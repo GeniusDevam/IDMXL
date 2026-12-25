@@ -127,6 +127,10 @@ fn queue_active(store: &Store) -> Result<bool, String> {
 #[tauri::command]
 async fn torrent_request(request: serde_json::Value) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // The window polls this. It must not wake the worker an update has just stopped.
+        if UPDATING.load(Ordering::SeqCst) {
+            return Err("update_in_progress".into());
+        }
         let store = open()?;
         let result = idmxl_engine::torrent::request(&store.directory, &engine_binary()?, &request)
             .map_err(|e| e.to_string())?;
