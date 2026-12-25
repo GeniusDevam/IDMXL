@@ -1,29 +1,47 @@
-# Signed updates and setup
+# Updates
 
-The updater code exists, but ordinary preview builds intentionally have no online update authority. **About this preview → Check for updates** reports that configuration is missing and makes no network request. Production signing credentials and an update endpoint have not been configured.
+**Check for updates**, in the sidebar, does the whole job. It asks the project's release page for a newer version, downloads it, checks it, installs it and opens IDMXL again. Nothing is contacted until the button is clicked.
 
-## What the owner needs
+- Downloads keep running while the update is fetched. If any are still running when it is ready, IDMXL asks before restarting. With nothing running, it goes ahead.
+- After the restart, the queue and the downloads that were running continue. A website that cannot resume starts that file again.
+- If the installation fails, the previous version is put back and opened, and the window says so.
+- The separately installed video lookup tools (`video` folder) are neither included nor changed.
 
-1. A Windows Authenticode code-signing certificate and access to its private key through the Windows certificate store. Choose a provider that supports the intended local or CI signer. Keep the provider's timestamp service address. Keep private keys and certificate passwords outside the repository, issue tracker and logs.
-2. An HTTPS address for the stable release envelope and an HTTPS origin for immutable installer files. Source repository visibility does not configure an update service. Draft release assets are not public downloads, and unauthenticated clients cannot retrieve private assets. Publish qualified artifacts on the approved public origin, or design authenticated distribution before deployment.
-3. A separate Ed25519 release-metadata key, encrypted offline backup and an assigned release owner. Its public key and the approved certificate thumbprint are embedded at build time. They cannot be changed through an app setting or a downloaded manifest.
+## What makes an update trustworthy
 
-## Prepare a release
+Releases are published on GitHub: an installer and `stable.json`, a short description signed with the project's Ed25519 key. The public half of that key and the address are in `crates/engine/release.json`, which is built into the engine. An update is installed only when all of this holds:
 
-Install the operator-only dependencies from `scripts/requirements-release.txt` in an isolated Python environment. Run `python scripts/sign-release.py --generate-key --key <secure-path-outside-repo> --public-file <public-key.txt>`. The script asks for a password and refuses to overwrite files. Back up the private key securely. This is a setup command for the owner, not something run automatically by this repository.
+- the description's signature matches that key, and it is for this product, channel and Windows x64;
+- its version is higher than the one running, and it is not older than a description this PC has already accepted;
+- it was issued in the past and has not expired (one year; the app accepts at most 400 days);
+- the installer has exactly the signed size and SHA-256, checked after the download and again right before it runs.
 
-Update the app, Cargo and frontend versions consistently. Run all checks in RELEASE-CHECKLIST.md, including media fixtures and native Clippy. Prepare a controlled FFmpeg build with `scripts/media-build.ps1` and retain its exact source and notices. Use `scripts/release-build.ps1` with Endpoint, ArtifactOrigin, PublicKeyFile, CertificateThumbprint, TimestampUrl and MediaBuildDirectory. The script validates configuration, builds with the public release authority embedded, and requests Tauri's Authenticode signing. It does not publish anything.
+Installers are **not signed with a Windows publisher certificate**, because the project has none. A person who downloads the installer in a browser therefore sees a SmartScreen warning. Updates do not depend on it: their trust comes from the signature above. If a certificate is bought later, add its `certificate_thumbprint` to `release.json` and sign the installers; the app and the installer step then also require that publisher.
 
-The preparation script validates the final installer signature. Install it in the release qualification VM and validate the installed application signature as well. Tauri restores the unpatched checkout executable after bundling, so that checkout file is not the packaged application to qualify. Fill `docs/release-manifest.example.json` with the final signed installer's SHA-256 and byte size. Set a positive, strictly increasing sequence and UTC Unix-millisecond issued/expires values, with at most fourteen days between them. Run `python scripts/sign-release.py --key <private-key.pem> --manifest <filled.json> --installer <signed-setup.exe> --output <stable.json>`. Upload the immutable installer first and publish the signed envelope last, at the configured address. Never reuse a sequence for different payload bytes. Refresh metadata before expiry, even when the app version stays unchanged.
+Someone who controls the signing key, or malware already running under the same Windows account, is outside this protection.
 
-This application uses its own small Ed25519-signed envelope and journalled downloader; it does not use Tauri's separate updater signature format. The Windows installer and app still require Authenticode. This implementation uses fixed Windows PowerShell verification/installer scripts. The computer must already permit those local scripts under its existing execution policy; IDMXL never changes policy or supplies a bypass flag. If organizational policy blocks them, use the separately verified manual installer. Native verification/installation without PowerShell remains a portability improvement before broad deployment. A fixture key or a self-signed test certificate is not a public production trust identity.
+## Publish a version
 
-## Checks and recovery
+1. Describe it in `docs/releases/<version>.md`. This text appears in the app and on GitHub.
+2. Run the tests (`scripts/test.ps1 -Faults -Protocols -Media -Torrents`) and commit.
+3. Run `scripts/release.ps1 -Version <version> -Publish`.
 
-The verifier binds product, stable channel, Windows x64 target, version, monotonically increasing sequence, exact installer hash/size, origin, issue time and expiry. It rejects downgrade, same-sequence equivocation, expired metadata, clock rollback relative to a previously seen release and unexpected origins. HTTPS, public-address DNS checks and Windows publisher validation also apply. A local administrator or malware running as the same Windows user is outside this protection boundary.
+The script writes the version number everywhere, commits it, builds the installer, signs its description, pushes the branch, creates the GitHub release and reads it back. Without `-Publish` it only builds and signs, into `.local/release/<version>`. The build needs the prepared media helpers (MEDIA-BUILD.md). Regenerate the shipped licence notices with `scripts/sbom.ps1` when dependencies change.
 
-Installation pauses managed downloads and stops queue admission. It validates the downloaded installer, takes exclusive profile/engine/scheduler locks, snapshots the committed database with `VACUUM INTO`, and saves the matching previous app, engine and helpers with a protected hash receipt. A detached fixed installer runner waits for the interface to exit, checks the installer again, runs NSIS and validates the installed app before restarting it. The runner records success/failure in the recovery directory.
+Everything on the release page is public.
 
-On failure, keep the current profile intact. Run the matching CLI's `update-recover <recovery-directory>` to validate the protected receipt and create a **new** restored profile. Launch `<recovery-directory>/previous/idmxl-desktop.exe` with `IDMXL_STATE_DIR` set to that returned path. This pairs the previous application with its database snapshot without silently rewinding newer history. User download files remain in their original locations. The current profile, failed installer and recovery evidence remain available.
+## The signing key
 
-Recovery snapshots contain protected download secrets and must stay under the same user's control. Do not upload them as diagnostics. Key loss, revocation, certificate rotation, browser-store acceptance, clean Windows upgrade testing and a real trusted production install/update round trip remain release-owner qualification tasks. A key rotation needs an update authenticated by the existing authority or a separately verified installer; server-side key replacement alone is insufficient.
+`scripts/release.py create-key` made the key once. It is in `%USERPROFILE%\.idmxl\release-signing-key.bin`, outside the repository, encrypted by Windows for the account that created it.
+
+**Keep a backup.** If the key is lost, installed copies cannot accept new releases and each needs one manual installation. `python scripts/release.py backup-key <file>` asks for a password and writes an encrypted copy to keep somewhere else. `restore-key <file>` brings it back on a new PC or Windows account.
+
+Replacing the key works only through an update signed with the old one.
+
+## How the installation runs
+
+The engine downloads into `updates/download-<hash>` in the profile, so an interrupted download continues. The app then notes what is running, pauses it, waits for the engine to be idle, and saves a recovery copy: the database, the app, the engine and the media helpers, with a protected receipt. It starts `install-update.ps1` and closes.
+
+That script waits for the app to exit, checks the installer again, ends leftover helpers from the installed folder and copies the whole folder. It runs the installer silently, then checks that the new engine and app report the expected version. On any failure it copies the previous folder back. Either way it opens IDMXL and leaves `install-result.json` in the recovery folder. The app passes `-ExecutionPolicy Bypass` for its own bundled scripts, because Windows refuses all scripts by default. That applies to those processes only.
+
+The three newest recovery copies are kept. To go back by hand, run `idmxl update-recover <recovery folder>`: it validates the receipt and creates a **new** profile from the saved history. Start `<recovery folder>/previous/idmxl-desktop.exe` with `IDMXL_STATE_DIR` set to the returned path. The current history is not touched. Recovery copies contain protected download secrets; do not attach them to reports.

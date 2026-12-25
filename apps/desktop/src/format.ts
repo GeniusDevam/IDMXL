@@ -32,3 +32,11 @@ export function waitingLabel(status: number | null | undefined): string {
     return "Waiting for server";
   return "Server error, retrying";
 }
+
+export function progressPercent(received: number, total: number): number {
+  if (!(total > 0) || !(received > 0)) return 0;
+  return Math.min(100, Math.floor((received / total) * 100));
+}
+export function sizeInMegabytes(bytes: number): string {
+  return `${(Math.max(0, bytes) / MEGABYTE).toFixed(1)} MB`;
+}

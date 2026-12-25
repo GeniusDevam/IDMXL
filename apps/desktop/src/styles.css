@@ -222,6 +222,26 @@ input {
   font-size: 11px;
   padding: 19px 10px 0;
 }
+.update-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #334a41;
+  border-radius: 7px;
+  background: transparent;
+  color: #cfe0d6;
+  font-size: 12px;
+  padding: 10px;
+  margin-bottom: 16px;
+  cursor: pointer;
+}
+.update-button:hover:not(:disabled) {
+  background: #22392f;
+}
+.update-button:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
 .about-button span {
   margin-left: auto;
   font-size: 10px;
@@ -317,6 +337,76 @@ h1 + p {
 }
 .secondary:hover:not(:disabled) {
   background: #f1f6ee;
+}
+.update-panel {
+  padding: 15px 18px;
+  border: 1px solid #d8e6dc;
+  background: #edf5ee;
+  border-radius: 8px;
+  color: #41614b;
+  margin-bottom: 22px;
+  font-size: 12px;
+}
+.update-panel.failed {
+  background: #fff0ed;
+  border-color: #edc7bf;
+  color: #7c3f33;
+}
+.update-panel strong {
+  font-size: 13px;
+}
+.update-panel p {
+  margin: 6px 0 0;
+  line-height: 1.6;
+}
+.update-panel .progress {
+  margin-top: 10px;
+  background: #d5e4d8;
+}
+.update-panel details {
+  margin-top: 8px;
+}
+.update-panel summary {
+  cursor: pointer;
+}
+.update-notes {
+  white-space: pre-line;
+}
+.update-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.update-actions:empty {
+  display: none;
+}
+:root[data-theme="dark"] .update-panel {
+  background: #1c2b25;
+  border-color: #435348;
+  color: #cfe0d6;
+}
+:root[data-theme="dark"] .update-panel.failed {
+  background: #3a2420;
+  border-color: #6d443b;
+  color: #ffbba9;
+}
+:root[data-theme="dark"] .update-panel .progress {
+  background: #435348;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] .update-panel {
+    background: #1c2b25;
+    border-color: #435348;
+    color: #cfe0d6;
+  }
+  :root[data-theme="system"] .update-panel.failed {
+    background: #3a2420;
+    border-color: #6d443b;
+    color: #ffbba9;
+  }
+  :root[data-theme="system"] .update-panel .progress {
+    background: #435348;
+  }
 }
 .notice {
   display: flex;
@@ -833,8 +923,12 @@ label > small {
   .nav-item span,
   .nav-item small,
   .sidebar-note,
+  .update-button span,
   .about-button {
     display: none;
+  }
+  .update-button {
+    justify-content: center;
   }
   .brand-mark {
     width: 39px;

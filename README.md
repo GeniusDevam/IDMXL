@@ -2,7 +2,7 @@
 
 **A Windows download manager for files, torrents and supported video/audio streams.** IDMXL combines a desktop interface, a persistent download queue, safe resume checks and optional browser integration. It uses a Rust/libcurl engine with a Tauri/React interface.
 
-**Status: 0.3.0 development preview for Windows 11 x64.** Everyday downloads and a defined media subset are implemented. This is an independent project; it is not affiliated with Internet Download Manager and does not provide full IDM feature parity.
+**Status: 0.4.0 development preview for Windows 11 x64.** Everyday downloads and a defined media subset are implemented. This is an independent project; it is not affiliated with Internet Download Manager and does not provide full IDM feature parity.
 
 ## Features
 
@@ -45,7 +45,7 @@ See [the capture and torrent update](docs/CAPTURE-TORRENTS.md) for the new workf
 
 ## Get started
 
-Public prebuilt installers are not published yet. Build from source using the steps below. Existing preview installers are unsigned, and online updates are not configured.
+Prebuilt installers are on the [releases page](https://github.com/GeniusDevam/IDMXL/releases/latest). They have no Windows publisher certificate, so Windows may warn about them. After that, **Check for updates** in the app installs new versions. You can also build from source using the steps below.
 
 ### Requirements
 
@@ -121,7 +121,7 @@ The current isolated Chromium tests exercise real native messaging, strong/no-ET
 - Media support is limited to the formats and manifest rules in [MEDIA.md](docs/MEDIA.md). DRM, encrypted/live streams, browser-session media extraction, blob-only players, arbitrary video-site extraction and playlists are unsupported. No universal codec/HDR or 8K compatibility is claimed.
 - Schedules require a logged-in user and a running queue worker. They do not wake a sleeping PC. Strict quotas and metered-network policies are not implemented.
 - FTP, website crawling, synchronization, proxy/authentication adapters and ZIP preview are outside this release.
-- Code signing and production update hosting are not configured. Use manual updates; the included updater needs a release authority before deployment. See [update setup](docs/UPDATES.md).
+- Installers have no Windows publisher certificate. Updates are verified with the project's own signature; see [updates](docs/UPDATES.md).
 - Clean-machine installation/upgrade, wider browser/workflow coverage, accessibility and binary distribution review remain open. Connection tuning does not guarantee a speed advantage over other downloaders.
 
 The previously qualified speed runtime passed **219 checks** (68 Rust, 76 ordinary Python, one

@@ -6,7 +6,7 @@ import "./styles.css";
 import { ImportLinks, QueueHours } from "./workflows";
 import { displayPath } from "./paths";
 import { MediaDialog, MediaDetails } from "./media";
-import { Updates } from "./updates";
+import { useUpdates } from "./updates";
 import { importableLinks } from "./links";
 import { DownloadManagement, FileControls } from "./controls";
 import { Torrents } from "./torrents";
@@ -138,6 +138,12 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
       </>
     ),
     folder: <path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9H3Z" />,
+    update: (
+      <>
+        <path d="M20 11a8 8 0 0 0-14.3-4L4 9M4 4v5h5" />
+        <path d="M4 13a8 8 0 0 0 14.3 4L20 15M20 20v-5h-5" />
+      </>
+    ),
     info: (
       <>
         <circle cx="12" cy="12" r="9" />
@@ -333,6 +339,7 @@ function App() {
     (sum, j) => sum + BigInt(j.speed_bytes_per_second),
     0n,
   );
+  const updates = useUpdates(native, active.length, friendly);
   const completed = jobs.filter((j) => j.state === "completed");
   const queued = jobs.filter((j) =>
     ["queued", "paused", "failed"].includes(j.state),
@@ -495,6 +502,17 @@ function App() {
             from the source to your PC.
           </p>
         </div>
+        {native && (
+          <button
+            className="update-button"
+            onClick={() => void updates.check()}
+            disabled={updates.busy}
+            title="Check for updates"
+          >
+            <Icon name="update" size={17} />
+            <span>{updates.busy ? "Updating…" : "Check for updates"}</span>
+          </button>
+        )}
         <button
           className="about-button"
           onClick={() => setShowAbout(!showAbout)}
@@ -566,6 +584,7 @@ function App() {
               </button>
             </div>
           )}
+          {updates.panel}
           {native && (
             <DownloadManagement
               jobs={[
@@ -592,15 +611,14 @@ function App() {
                 verified checkpoints, pause/resume and integrity checks. HTTP and
                 media use named queues; torrents have a parallel queue. Browser handoff
                 needs the separate extension setup. Media downloads preserve
-                selected original tracks. Online updates need the release
-                owner's signing and hosting setup.
+                selected original tracks. IDMXL looks for a new version only
+                when you choose Check for updates.
               </p>
               <small>
                 {caps
                   ? `libcurl ${caps.libcurl} · ${caps.tls} · ${caps.credential_storage}`
                   : "No account required. Your download history stays on this PC."}
               </small>
-              {native && <Updates formatError={friendly} />}
               {native && (
                 <>
                   <label className="check-label">
@@ -1430,6 +1448,24 @@ function friendly(error: unknown): string {
       "The update metadata is older than a release this app has already verified.",
     update_metadata_expired_or_clock_invalid:
       "The release information has expired, or this PC's clock is incorrect. Check the date and try again later.",
+    update_server_unavailable:
+      "The release page could not be reached. Check your internet connection and try again.",
+    update_download_interrupted:
+      "The download of the update stopped. Try again and it continues where it was.",
+    update_download_changed:
+      "The downloaded update did not match the published one, so it was removed. Nothing has been installed.",
+    update_size_mismatch:
+      "The downloaded update did not match the published one. Nothing has been installed.",
+    update_selection_changed:
+      "A different version was published in the meantime. Check for updates again.",
+    update_needs_installed_app:
+      "This copy was not installed with the IDMXL installer, so it cannot replace itself. Install IDMXL first.",
+    update_backup_failed:
+      "The current version could not be backed up, so nothing was changed. Check that this drive has free space.",
+    update_launch_failed:
+      "Windows did not start the installation. Nothing was changed.",
+    invalid_update_manifest:
+      "The release page returned something unexpected. Nothing has been installed.",
     signature_verification_failed:
       "Windows did not validate the expected publisher's signature. The update has not been installed.",
     media_helper_missing:

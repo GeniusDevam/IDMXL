@@ -31,7 +31,7 @@ Video workflow updated 8 November 2026; other rows retain their recorded qualifi
 | F25 | Progress/history | Partial: history/search, received/durable bytes, sampled speed/ETA and actionable cooldowns; large-history/UI performance qualification pending. |
 | F26 | Interface | Partial: job/queue/schedule controls, tray, light/dark/system theme and folder reveal; full customization and accessibility qualification pending. |
 | F27 | Languages/accessibility | Pending qualification; English baseline. |
-| F28 | Installation/updates | Partial: NSIS, schema-v6 idle migration/backups, Ed25519 metadata and publisher-checked updater, paired recovery and owner setup tools. Production authority is unset; trusted update round trip, clean-machine and distribution gates remain. |
+| F28 | Installation/updates | Partial: NSIS, idle migration/backups, and Check for updates from signed GitHub releases, with automatic restore on failure and paired recovery. No publisher certificate; clean-machine and store distribution gates remain. |
 | F29 | Completion actions | Scoped implementation: explicit reveal-in-folder, optional fixed-text completion notifications while the interface runs, and explicit interface exit with background downloads retained. Windows suppression/installed notification qualification and advanced actions remain. |
 | F30 | Size/integrity | Partial: real 4 GiB-plus transfer/hash through a 397-character Unicode path passed; disk-full, reparse races and filesystem matrix pending. |
 | F31 | Sleep/network recovery | Partial: explicit rerun/resume; sleep/network-change qualification pending. |

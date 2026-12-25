@@ -377,24 +377,49 @@ async fn check_updates() -> Result<idmxl_engine::updates::UpdateView, String> {
     .await
     .map_err(|_| "operation_failed".to_owned())?
 }
+/// What the last update did, kept for the window that opens after it.
+static UPDATE_OUTCOME: Mutex<Option<idmxl_engine::updates::UpdateOutcome>> = Mutex::new(None);
+
+#[tauri::command]
+fn update_outcome() -> Option<idmxl_engine::updates::UpdateOutcome> {
+    UPDATE_OUTCOME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+#[tauri::command]
+async fn update_progress() -> Result<Option<idmxl_engine::updates::UpdateProgress>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        idmxl_engine::updates::progress(&directory()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "operation_failed".to_owned())?
+}
+/// Downloads keep running while the installer is fetched and checked.
+#[tauri::command]
+async fn download_update(version: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        idmxl_engine::updates::download(&directory(), &version)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "operation_failed".to_owned())?
+}
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let config = idmxl_engine::updates::configuration()
-            .map_err(|e| e.to_string())?
-            .ok_or("updates_not_configured")?;
-        let profile = directory();
-        {
-            let store = open()?;
-            store
-                .set_queue_running(false)
-                .map_err(|_| "operation_failed")?;
-            for job in store.list().map_err(|_| "history_unavailable")? {
-                if matches!(job.state.as_str(), "downloading" | "verifying" | "pausing") {
-                    let _ = store.request(&job.id, "paused");
-                }
-            }
+        let installed = std::env::current_exe()
+            .map_err(|_| "operation_failed")?
+            .parent()
+            .ok_or("operation_failed")?
+            .to_path_buf();
+        // A portable copy or a developer build has nothing for an installer to replace.
+        if !installed.join("uninstall.exe").is_file() {
+            return Err("update_needs_installed_app".into());
         }
+        let profile = directory();
+        // Already here after download_update; this confirms it has not changed.
         let installer =
             idmxl_engine::updates::download(&profile, &version).map_err(|e| e.to_string())?;
         // Reopen for business unless the installer really takes over below.
@@ -402,36 +427,33 @@ async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), St
         impl Drop for Resume {
             fn drop(&mut self) {
                 UPDATING.store(false, Ordering::SeqCst);
+                if let Ok(engine) = engine_binary() {
+                    let _ = idmxl_engine::updates::resume(&directory(), &engine);
+                }
             }
         }
         stop_polling();
         let resume = Resume;
-        let installed = std::env::current_exe()
-            .map_err(|_| "operation_failed")?
-            .parent()
-            .ok_or("operation_failed")?
-            .to_path_buf();
+        idmxl_engine::updates::suspend(&profile, &version).map_err(|_| "operation_failed")?;
+        // Torrents save their progress and come back with the app.
+        let _ = idmxl_engine::torrent::request(
+            &profile,
+            &engine_binary()?,
+            &serde_json::json!({"kind":"shutdown"}),
+        );
         let started = std::time::Instant::now();
         let recovery = loop {
             match idmxl_engine::updates::snapshot(&profile, &installed) {
                 Ok(path) => break path,
                 Err(e)
                     if e.to_string() == "update_requires_idle_app"
-                        && started.elapsed().as_secs() < 10 =>
+                        && started.elapsed().as_secs() < 20 =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(100))
                 }
                 Err(e) => return Err(e.to_string()),
             }
         };
-        let file = std::fs::File::open(&installer).map_err(|_| "operation_failed")?;
-        let hash = idmxl_engine::platform::hash_extent(
-            &file,
-            0,
-            file.metadata().map_err(|_| "operation_failed")?.len(),
-        )
-        .map_err(|_| "operation_failed")?;
-        drop(file);
         let script = recovery.join("install-update.ps1");
         std::fs::write(
             &script,
@@ -454,20 +476,23 @@ async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), St
             ])
             .arg(script)
             .arg("-Installer")
-            .arg(installer)
+            .arg(installer.path)
             .arg("-InstalledDirectory")
             .arg(installed)
             .arg("-RecoveryDirectory")
             .arg(recovery)
             .arg("-Sha256")
-            .arg(hash)
-            .arg("-Thumbprint")
-            .arg(config.certificate_thumbprint)
+            .arg(installer.sha256)
+            .arg("-Version")
+            .arg(version)
             .arg("-ParentProcessId")
             .arg(std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(thumbprint) = installer.certificate_thumbprint {
+            command.arg("-Thumbprint").arg(thumbprint);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -481,7 +506,6 @@ async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), St
     .await
     .map_err(|_| "operation_failed".to_owned())?
 }
-
 #[tauri::command]
 async fn inspect_media(url: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -639,6 +663,14 @@ fn main() {
         return;
     };
     drop(store);
+    // After an update, or one that was cut short: continue what it had paused.
+    if let Ok(engine) = engine_binary()
+        && let Ok(outcome) = idmxl_engine::updates::resume(&directory(), &engine)
+    {
+        *UPDATE_OUTCOME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = outcome;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -661,7 +693,7 @@ fn main() {
             let menu = Menu::with_items(app, &[&show, &pause, &exit])?;
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("IDMXL â€” background downloads")
+                .tooltip("IDMXL — background downloads")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         show_main(app);
@@ -708,7 +740,10 @@ fn main() {
             add_media,
             media_details,
             check_updates,
+            update_progress,
+            download_update,
             install_update,
+            update_outcome,
             refresh_source,
             completion_settings,
             quit_interface,

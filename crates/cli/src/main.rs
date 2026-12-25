@@ -94,8 +94,10 @@ enum Command {
     MediaDetails { id: String },
     /// Replace an expired file URL from JSON stdin, retaining only provably matching checkpoints.
     RefreshSource { id: String },
-    /// Check authenticated release metadata; unconfigured previews do not access the network.
+    /// Ask the project's release page for a newer signed version.
     UpdateCheck,
+    /// Download and verify the version found by update-check. Never installs it.
+    UpdateDownload { version: String },
     /// Restore an update backup into a separate profile, preserving the current profile.
     UpdateRecover { directory: PathBuf },
     /// Get a queue's recurring local-time hours; --set reads a window or null from stdin.
@@ -145,6 +147,14 @@ fn run() -> Result<()> {
         println!(
             "{}",
             serde_json::to_string_pretty(&idmxl_engine::updates::check(&directory)?)?
+        );
+        return Ok(());
+    }
+    if let Command::UpdateDownload { version } = &cli.command {
+        let installer = idmxl_engine::updates::download(&directory, version)?;
+        println!(
+            "{}",
+            serde_json::json!({"installer":installer.path,"sha256":installer.sha256})
         );
         return Ok(());
     }
@@ -235,7 +245,9 @@ fn run() -> Result<()> {
         Command::Pause { id } => serde_json::to_value(store.request(&id, "paused")?)?,
         Command::Cancel { id } => serde_json::to_value(store.request(&id, "canceled")?)?,
         Command::Doctor => unreachable!(),
-        Command::UpdateCheck | Command::UpdateRecover { .. } => unreachable!(),
+        Command::UpdateCheck | Command::UpdateDownload { .. } | Command::UpdateRecover { .. } => {
+            unreachable!()
+        }
         Command::QueueWindow { queue, set } => {
             if set {
                 let window: Option<idmxl_engine::QueueWindow> = read_json(16384)?;

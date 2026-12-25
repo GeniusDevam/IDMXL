@@ -11,13 +11,19 @@ const load = (text) =>
     `data:text/javascript;base64,${Buffer.from(ts.transpile(text, { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 })).toString("base64")}`
   );
 const { importableLinks } = await load(source);
-const { duration, limitToMegabytes, megabytesToLimit, waitingLabel } =
-  await load(
-    readFileSync(
-      new URL("../apps/desktop/src/format.ts", import.meta.url),
-      "utf8",
-    ),
-  );
+const {
+  duration,
+  limitToMegabytes,
+  megabytesToLimit,
+  progressPercent,
+  sizeInMegabytes,
+  waitingLabel,
+} = await load(
+  readFileSync(
+    new URL("../apps/desktop/src/format.ts", import.meta.url),
+    "utf8",
+  ),
+);
 test("time left is readable at every scale", () => {
   for (const [seconds, text] of [
     [0, "0s"],
@@ -39,6 +45,15 @@ test("speed limits survive the round trip between MB/s and saved bytes", () => {
   assert.equal(megabytesToLimit("0.0000001"), 1024);
   for (const text of ["-1", "fast", "Infinity"])
     assert.equal(megabytesToLimit(text), null);
+});
+test("update progress never shows more than was published", () => {
+  assert.equal(progressPercent(0, 100), 0);
+  assert.equal(progressPercent(999, 1000), 99);
+  assert.equal(progressPercent(1000, 1000), 100);
+  assert.equal(progressPercent(2000, 1000), 100);
+  assert.equal(progressPercent(5, 0), 0);
+  assert.equal(sizeInMegabytes(31_457_280), "30.0 MB");
+  assert.equal(sizeInMegabytes(-1), "0.0 MB");
 });
 test("a waiting download says what it is waiting for", () => {
   assert.equal(waitingLabel(0), "Waiting for connection");

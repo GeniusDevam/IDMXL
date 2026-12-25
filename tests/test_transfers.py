@@ -139,9 +139,9 @@ class TransferTests(unittest.TestCase):
             process.communicate(timeout=10)
         self.temp.cleanup()
 
-    def command(self, *args, success=True, input=None):
+    def command(self, *args, success=True, input=None, timeout=35):
         result = subprocess.run([str(EXE), "--state-dir", str(self.state), *args], input=input,
-                                text=True, encoding="utf-8", capture_output=True, timeout=35)
+                                text=True, encoding="utf-8", capture_output=True, timeout=timeout)
         if success:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -172,8 +172,8 @@ class TransferTests(unittest.TestCase):
             time.sleep(0.025)
         self.fail("checkpoint timeout")
 
-    def assert_completed(self, job, expected_mode=None):
-        result = self.command("run", job["id"])
+    def assert_completed(self, job, expected_mode=None, timeout=35):
+        result = self.command("run", job["id"], timeout=timeout)
         self.assertEqual(result["state"], "completed")
         self.assertEqual(result["sha256"], DIGEST)
         self.assertEqual(result["durable_bytes"], str(len(DATA)))
@@ -341,7 +341,9 @@ class TransferTests(unittest.TestCase):
         self.assert_completed(self.add("/truncate"), "ranged")
 
     def test_retry_after_throttle(self):
-        self.assert_completed(self.add("/throttle"), "ranged")
+        # Four new ranges are each refused once, and every refusal is followed by a
+        # pause of at least five seconds: about 32 seconds on an idle computer.
+        self.assert_completed(self.add("/throttle"), "ranged", timeout=90)
 
     def test_pause_and_resume_reuses_verified_extents(self):
         job = self.add("/slow")

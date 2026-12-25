@@ -127,3 +127,13 @@ This replaces the single active job of ADR-007, the opt-in controller and the ET
 - **Splitting.** The original response is cut at a recovery-block boundary by a cap in its receiver. The writer needs no change, because every boundary it sees is still a whole block. Splitting at HTTP level costs one closed connection.
 - **Segments.** Parts of a playlist are received whole in memory (8 MiB at most, larger ones use the ranged engine) and published in groups of 16 with the ordinary intent, rename and completion steps. A crash between them is finished by the same recovery that protects single files.
 - **Hashing.** File data uses Windows' SHA-256, with the portable implementation as fallback.
+
+## ADR-016: signed releases on GitHub without a publisher certificate (25 December 2026)
+
+This replaces the external release gates of ADR-014. Its signed description, monotonic receipt and paired recovery stay.
+
+- **Host.** `stable.json` and the installer are assets of the latest GitHub release. The address and public key are built in from `crates/engine/release.json`, so every build can update. There is no background check.
+- **Trust.** The Ed25519 signature binds version, size and SHA-256. The Authenticode check is optional, because it needs a bought certificate and requiring it left updates unusable. It is enforced as soon as a thumbprint is configured.
+- **Validity.** A static host cannot re-sign a description every two weeks, so it may be valid for up to 400 days instead of 14. The cost: someone able to block or replay the release page could hide a new version for longer. They still cannot install an old or changed one.
+- **Failure.** The installer step copies the whole program folder first and puts it back on any error, including a wrong version afterwards. It removes the engine before the installer runs, so that a browser cannot start a helper that locks files.
+- **Continuity.** What was running is stored before the pause and continued by the next start, also when the update did not happen.

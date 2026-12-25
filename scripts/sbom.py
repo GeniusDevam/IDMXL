@@ -15,10 +15,10 @@ def metadata(cargo,manifest):
     return json.loads(result.stdout)
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument("--cargo",default="cargo");parser.add_argument("--engine",type=Path,required=True);parser.add_argument("--output",type=Path,required=True);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument("--cargo",default="cargo");parser.add_argument("--engine",type=Path,required=True);parser.add_argument("--output",type=Path,required=True);parser.add_argument("--notices",type=Path);args=parser.parse_args()
     out=args.output;out.mkdir(parents=True,exist_ok=True)
     notices=out / "notices";notices.mkdir(exist_ok=True)
-    components={};graphs=[];missing=[]
+    components={};graphs=[];missing=[];texts={}
     def notice_files(ref,folder,explicit=None):
         candidates=[]
         if explicit:candidates.append(folder / explicit)
@@ -29,6 +29,12 @@ def main():
         for file in candidates:
             name=hashlib.sha256(ref.encode()).hexdigest()[:16]+"-"+file.name
             (notices / name).write_bytes(file.read_bytes())
+            keep(ref,file)
+    def keep(ref,file):
+        # Many packages share one text: ship it once, under every name it covers.
+        text="\n".join(line.rstrip() for line in file.read_text(encoding="utf-8",errors="replace").lstrip("\ufeff").splitlines()).strip()
+        if text:texts.setdefault(text,set()).add(ref)
+    embedded={"curl-sys":"curl/COPYING","libnghttp2-sys":"nghttp2/COPYING","libz-sys":"src/zlib/LICENSE"}
     for manifest in [ROOT / "Cargo.toml",ROOT / "apps/desktop/src-tauri/Cargo.toml"]:
         data=metadata(args.cargo,manifest);ids={}
         for package in data["packages"]:
@@ -39,6 +45,7 @@ def main():
             if package.get("license"):component["licenses"]=[{"expression":package["license"]}]
             components[ref]=component
             notice_files(ref,Path(package["manifest_path"]).parent,package.get("license_file"))
+            if package["name"] in embedded:keep(f"{ref} (included library)",Path(package["manifest_path"]).parent / embedded[package["name"]])
         for node in data["resolve"]["nodes"]:
             if node["id"] in ids:graphs.append({"ref":ids[node["id"]],"dependsOn":sorted({ids[n] for n in node["dependencies"] if n in ids})})
     frontend=ROOT / "apps/desktop"
@@ -53,6 +60,8 @@ def main():
         if license:component["licenses"]=[{"expression":license}]
         if package.get("integrity"):component["properties"]=[{"name":"npm:integrity","value":package["integrity"]}]
         components[ref]=component;notice_files(ref,frontend / path)
+        if package.get("dev"):
+            for names in texts.values():names.discard(ref)
     # These native libraries are embedded by the cargo *-sys crates and need their own review.
     doctor=json.loads(subprocess.run([str(args.engine),"doctor"],capture_output=True,text=True,check=True).stdout)
     native=[("libcurl",doctor["libcurl"],"curl"),("nghttp2",doctor["nghttp2"],"MIT"),("SQLite",doctor["sqlite"],"blessing"),("zlib",doctor["zlib"],"Zlib")]
@@ -97,6 +106,16 @@ def main():
          "components":sorted(components.values(),key=lambda n:n["bom-ref"]),"dependencies":[{"ref":ref,"dependsOn":sorted(deps)} for ref,deps in sorted(merged.items())]}
     (out / "sbom.cdx.json").write_text(json.dumps(bom,indent=2),encoding="utf-8")
     (out / "NOTICE-REVIEW.md").write_text("# Notice review required\n\nThis inventory includes build/test dependencies as well as runtime dependencies. Collected texts do not select a product licence or replace a distribution audit. Review embedded native sources, static-link obligations, compiler runtime, WebView2 and installer materials before distribution.\n\nPackages without a root notice file:\n\n"+"\n".join("- "+n for n in sorted(set(missing))),encoding="utf-8")
+    if args.notices:
+        shipped=[c for c in components.values() if c["bom-ref"].startswith(("pkg:cargo/","native:")) or c["bom-ref"].startswith("pkg:npm/") and c.get("scope")!="optional"]
+        lines=["IDMXL uses the third-party software listed here, under the licences shown.",
+               "The media tools and the torrent worker keep their own notices in the media and torrent\\notices folders.",""]
+        for component in sorted(shipped,key=lambda n:n["bom-ref"]):
+            license=" ".join(l.get("expression") or l["license"]["name"] for l in component.get("licenses",[])) or "see text"
+            lines.append(f"{component['name']} {component['version']}: {license}")
+        for text,names in sorted(texts.items(),key=lambda item:sorted(item[1])[:1]):
+            if names:lines+=["","="*78,"Applies to: "+", ".join(sorted(names)),"="*78,"",text]
+        args.notices.write_text("\n".join(lines)+"\n",encoding="utf-8",newline="\n")
     print(json.dumps({"components":len(components),"notice_files":len(list(notices.iterdir())),"missing_root_notice":len(set(missing)),"output":str(out)}))
 
 if __name__=="__main__":main()
