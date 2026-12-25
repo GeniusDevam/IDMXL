@@ -39,7 +39,8 @@ export function ImportLinks({
     rules: [],
   });
   const [queue, setQueue] = useState("Default");
-  const [replayable, setReplayable] = useState(false);
+  const [replayable, setReplayable] = useState(true);
+  const [startQueue, setStartQueue] = useState(true);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -153,6 +154,15 @@ export function ImportLinks({
       setNotice(
         `${value.results.filter((result) => result.status === "queued").length} added; ${value.results.filter((result) => result.status === "duplicate").length} duplicate links skipped; ${value.results.filter((result) => result.status === "rejected").length} need attention.`,
       );
+      if (
+        startQueue &&
+        value.results.some((result) => result.status === "queued")
+      )
+        await invoke("queue_control", {
+          running: true,
+          speedLimit: null,
+          activeDownloads: null,
+        });
       onAdded();
     } catch (error) {
       setError(formatError(error));
@@ -331,16 +341,29 @@ export function ImportLinks({
               onChange={(event) => setReplayable(event.target.checked)}
             />
             <span>
-              Allow probing and parallel requests
+              Fast, resumable downloads
               <small>
-                Use only for reusable file links. Leave off for one-time links.
+                Uses several connections and can continue after a pause. Turn
+                this off only for links that work exactly once.
+              </small>
+            </span>
+          </label>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={startQueue}
+              onChange={(event) => setStartQueue(event.target.checked)}
+            />
+            <span>
+              Start the queue
+              <small>
+                Runs everything waiting in the queue. Recurring hours still
+                apply.
               </small>
             </span>
           </label>
           <p className="form-note">
-            Added jobs can start while the queue is running. A queue's recurring
-            hours apply automatically. This imports file links; it does not scan
-            pages or discover videos.
+            This imports file links; it does not scan pages or discover videos.
           </p>
         </fieldset>
         {error && (

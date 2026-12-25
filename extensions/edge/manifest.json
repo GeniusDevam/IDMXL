@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "IDMXL — Downloads",
-  "version": "0.2.0",
-  "description": "Download with IDMXL, with one save location and independent native transfers. Includes torrent handoff.",
+  "version": "0.4.0",
+  "description": "Download files, torrents and detected videos with IDMXL. Choose original video quality, audio and save location.",
   "permissions": [
     "contextMenus",
     "nativeMessaging",

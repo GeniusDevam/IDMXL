@@ -76,6 +76,11 @@ class Torrents(unittest.TestCase):
 
     def start_seed(self, torrent, limit=8*1024*1024, utp=False):
         self.seed = lt.session(LOCAL | dict(upload_rate_limit=limit,enable_incoming_utp=utp,enable_outgoing_utp=utp,allow_multiple_connections_per_ip=True))
+        # libtorrent binds asynchronously. Port zero is not a usable peer address.
+        deadline = time.monotonic() + 10
+        while self.seed.listen_port() == 0 and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertGreater(self.seed.listen_port(), 0, "Local seed did not bind its listener")
         params = lt.load_torrent_file(str(torrent))
         params.save_path = str(self.seed_dir)
         params.flags &= ~lt.torrent_flags.auto_managed

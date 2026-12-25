@@ -10,6 +10,12 @@ import { Updates } from "./updates";
 import { importableLinks } from "./links";
 import { DownloadManagement, FileControls } from "./controls";
 import { Torrents } from "./torrents";
+import {
+  duration,
+  limitToMegabytes,
+  megabytesToLimit,
+  waitingLabel,
+} from "./format";
 
 type Job = {
   id: string;
@@ -46,6 +52,14 @@ type Policy = {
   retries: number;
   recovery_timeout_seconds: number;
   speed_limit: number;
+};
+type Snapshot = {
+  revision: number;
+  /** Omitted when nothing changed since the revision this window already has. */
+  jobs: Job[] | null;
+  running: boolean;
+  speed_limit: string;
+  active_downloads: number;
 };
 type Filter = "all" | "active" | "completed";
 const activeStates = new Set([
@@ -165,14 +179,20 @@ function App() {
   const [url, setUrl] = useState("");
   const [destination, setDestination] = useState("");
   const [digest, setDigest] = useState("");
-  const [replayable, setReplayable] = useState(false);
+  const [replayable, setReplayable] = useState(true);
+  const [startNow, setStartNow] = useState(true);
   const [working, setWorking] = useState("");
   const [selected, setSelected] = useState<Job | null>(null);
   const [showAbout, setShowAbout] = useState(false);
   const [caps, setCaps] = useState<Record<string, unknown> | null>(null);
   const [queueRunning, setQueueRunning] = useState(false);
   const [queueLimit, setQueueLimit] = useState("0");
+  const [activeDownloads, setActiveDownloads] = useState(3);
+  const [limited, setLimited] = useState(false);
   const queueSettingsLoaded = useRef(false);
+  const revision = useRef<number | null>(null);
+  const polling = useRef(false);
+  const [, setClock] = useState(0);
   const [policyDraft, setPolicyDraft] = useState<Policy | null>(null);
   const [theme, setTheme] = useState(
     localStorage.getItem("idmxl-theme") || "system",
@@ -183,13 +203,16 @@ function App() {
   async function refresh() {
     if (!native) return;
     try {
-      setJobs(await invoke<Job[]>("list_jobs"));
-      const status = await invoke<{ running: boolean; speed_limit: string }>(
-        "queue_status",
-      );
+      const status = await invoke<Snapshot>("downloads_snapshot", {
+        known: revision.current,
+      });
+      if (status.jobs) setJobs(status.jobs);
+      revision.current = status.revision;
       setQueueRunning(status.running);
+      setActiveDownloads(status.active_downloads);
+      setLimited(status.speed_limit !== "0");
       if (!queueSettingsLoaded.current) {
-        setQueueLimit(status.speed_limit);
+        setQueueLimit(limitToMegabytes(status.speed_limit));
         queueSettingsLoaded.current = true;
       }
     } catch {
@@ -208,9 +231,27 @@ function App() {
       void invoke<{ notify: boolean }>("completion_settings")
         .then((settings) => setNotifyCompleted(settings.notify))
         .catch(() => {});
-    const timer = window.setInterval(() => void refresh(), 750);
-    return () => window.clearInterval(timer);
+    // Skip a beat rather than queue up behind a slow answer, and rest while hidden.
+    async function poll() {
+      if (polling.current || document.hidden) return;
+      polling.current = true;
+      await refresh();
+      polling.current = false;
+    }
+    const timer = window.setInterval(() => void poll(), 750);
+    const shown = () => void poll();
+    document.addEventListener("visibilitychange", shown);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", shown);
+    };
   }, []);
+  const counting = jobs.some((j) => j.retry_not_before);
+  useEffect(() => {
+    if (!counting) return;
+    const timer = window.setInterval(() => setClock((n) => n + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [counting]);
   useEffect(() => {
     if (!native) return;
     function review(text: string) {
@@ -288,8 +329,9 @@ function App() {
   }, [selected?.id]);
 
   const active = jobs.filter((j) => activeStates.has(j.state));
-  const nativeActive = active.filter(
-    (j) => j.mode !== "browser" && j.state !== "waiting",
+  const currentSpeed = active.reduce(
+    (sum, j) => sum + BigInt(j.speed_bytes_per_second),
+    0n,
   );
   const completed = jobs.filter((j) => j.state === "completed");
   const queued = jobs.filter((j) =>
@@ -340,6 +382,30 @@ function App() {
       setWorking("");
     }
   }
+  async function saveQueue(settings: {
+    running?: boolean;
+    limit?: string;
+    downloads?: number;
+  }) {
+    const limit =
+      settings.limit === undefined ? undefined : megabytesToLimit(settings.limit);
+    if (limit === null) {
+      setError(friendly("invalid_speed_limit"));
+      return;
+    }
+    setError("");
+    try {
+      await invoke("queue_control", {
+        running: settings.running ?? queueRunning,
+        speedLimit: limit === undefined ? null : String(limit),
+        activeDownloads: settings.downloads ?? null,
+      });
+      if (limit !== undefined) setQueueLimit(limitToMegabytes(limit));
+      await refresh();
+    } catch (e) {
+      setError(friendly(e));
+    }
+  }
   async function chooseDestination() {
     let name = "download.bin";
     try {
@@ -359,7 +425,7 @@ function App() {
     setWorking("new");
     setError("");
     try {
-      await invoke<Job>("add_job", {
+      const job = await invoke<Job>("add_job", {
         url,
         destination,
         replayable,
@@ -369,7 +435,9 @@ function App() {
       setUrl("");
       setDestination("");
       setDigest("");
-      setReplayable(false);
+      setReplayable(true);
+      // A running queue starts it by itself.
+      if (startNow && !queueRunning) await invoke("start_job", { id: job.id });
       await refresh();
     } catch (e) {
       setError(friendly(e));
@@ -432,7 +500,7 @@ function App() {
           onClick={() => setShowAbout(!showAbout)}
         >
           <Icon name="info" size={17} />
-          About this preview<span>0.2</span>
+          About this preview<span>{String(caps?.version ?? "")}</span>
         </button>
       </aside>
 
@@ -577,7 +645,9 @@ function App() {
                 "activity",
                 "In progress",
                 active.length.toString(),
-                "Working on it",
+                currentSpeed > 0n
+                  ? `${bytes(currentSpeed)}/s in total`
+                  : "Working on it",
               ],
               [
                 "check",
@@ -613,29 +683,42 @@ function App() {
               <button
                 className="secondary"
                 disabled={!native || Boolean(working)}
-                onClick={async () => {
-                  try {
-                    await invoke("queue_control", {
-                      running: !queueRunning,
-                      speedLimit: queueRunning ? null : queueLimit,
-                    });
-                    await refresh();
-                  } catch (e) {
-                    setError(friendly(e));
-                  }
-                }}
+                onClick={() =>
+                  void saveQueue({
+                    running: !queueRunning,
+                    limit: queueRunning ? undefined : queueLimit,
+                  })
+                }
               >
                 {queueRunning ? "Pause IDMXL queue" : "Start IDMXL queue"}
               </button>
               <label>
-                IDMXL queue limit (bytes/s){" "}
+                Speed limit (MB/s, 0 for none){" "}
                 <input
                   type="number"
                   min="0"
-                  max="10000000000"
+                  max="100000"
+                  step="any"
                   value={queueLimit}
                   onChange={(e) => setQueueLimit(e.target.value)}
+                  onBlur={() => void saveQueue({ limit: queueLimit })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
                 />
+              </label>
+              <label>
+                Downloads at once{" "}
+                <select
+                  value={activeDownloads}
+                  onChange={(e) =>
+                    void saveQueue({ downloads: Number(e.target.value) })
+                  }
+                >
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                    <option key={n}>{n}</option>
+                  ))}
+                </select>
               </label>
               <label>
                 Theme{" "}
@@ -649,9 +732,11 @@ function App() {
                 </select>
               </label>
               <small>
-                {queueRunning
-                  ? "Queue runs in the background"
-                  : "Queue stopped"}
+                {!queueRunning
+                  ? "Queue stopped"
+                  : limited
+                    ? "Queue runs one download at a time while limited"
+                    : "Queue runs in the background"}
               </small>
             </div>
             {jobs.some((job) => job.mode === "browser") && (
@@ -718,7 +803,7 @@ function App() {
                         <span>
                           {bytes(job.received_bytes)} / {bytes(job.total_bytes)}
                           {job.state === "downloading" &&
-                            ` · ${bytes(job.speed_bytes_per_second)}/s${job.eta_seconds ? ` · ~${job.eta_seconds}s left` : ""}`}
+                            ` · ${bytes(job.speed_bytes_per_second)}/s${job.eta_seconds ? ` · ${duration(Number(job.eta_seconds))} left` : ""}`}
                         </span>
                         <span className={`job-state ${job.state}`}>
                           {job.state === "completed" && !job.file_available
@@ -726,7 +811,7 @@ function App() {
                             : job.state === "queued" && !job.queue_window_open
                               ? "Waiting for queue hours"
                               : job.state === "waiting"
-                                ? "Waiting for server"
+                                ? waitingLabel(job.last_http_status)
                                 : job.state.replaceAll("_", " ")}
                         </span>
                       </div>
@@ -742,7 +827,7 @@ function App() {
                             Number(job.retry_not_before),
                           ).toLocaleString()}
                           {job.state === "waiting" &&
-                            ` · ${Math.max(0, Math.ceil((Number(job.retry_not_before) - Date.now()) / 1000))}s remaining`}
+                            ` · ${duration(Math.max(0, (Number(job.retry_not_before) - Date.now()) / 1000))} remaining`}
                         </p>
                       )}
                     </div>
@@ -775,7 +860,11 @@ function App() {
                       {activeStates.has(job.state) ? (
                         <button
                           className="icon-button"
-                          title="Pause download"
+                          title={
+                            job.mode === "sequential"
+                              ? "Pause download. This server cannot resume, so it will start over"
+                              : "Pause download"
+                          }
                           aria-label={`Pause ${job.name}`}
                           disabled={
                             working === job.id || job.state === "pausing"
@@ -795,19 +884,14 @@ function App() {
                                 : "icon-button"
                             }
                             title={
-                              job.mode !== "browser" && nativeActive.length
-                                ? "Pause the current download before starting another"
-                                : job.state === "failed" &&
-                                    job.mode !== "browser"
-                                  ? "Retry now"
-                                  : "Start or resume"
+                              job.state === "failed" && job.mode !== "browser"
+                                ? "Retry now"
+                                : "Start or resume"
                             }
                             aria-label={`${job.state === "failed" && job.mode !== "browser" ? "Retry now" : "Start"} ${job.name}`}
                             disabled={
                               Boolean(working) ||
-                              (job.mode === "browser"
-                                ? !job.replayable
-                                : nativeActive.length > 0)
+                              (job.mode === "browser" && !job.replayable)
                             }
                             onClick={() =>
                               void action(
@@ -1007,9 +1091,9 @@ function App() {
                     Automatically tune connections
                   </label>
                   <p className="form-note">
-                    Automatic tuning uses up to the selected maximum for
-                    resumable downloads. Speed limits use a fixed connection
-                    count.
+                    Automatic tuning opens four connections and keeps more, up to
+                    this maximum, only while they make the download faster.
+                    Speed limits use a fixed connection count.
                   </p>
                   <label>
                     Network retries
@@ -1027,15 +1111,18 @@ function App() {
                     />
                   </label>
                   <label>
-                    Job limit (bytes/s; 0 unlimited)
+                    Speed limit for this file (MB/s, 0 for none)
                     <input
+                      key={selected.id}
                       type="number"
                       min="0"
-                      value={policyDraft.speed_limit}
+                      max="100000"
+                      step="any"
+                      defaultValue={limitToMegabytes(policyDraft.speed_limit)}
                       onChange={(e) =>
                         setPolicyDraft({
                           ...policyDraft,
-                          speed_limit: Number(e.target.value),
+                          speed_limit: megabytesToLimit(e.target.value) ?? 0,
                         })
                       }
                     />
@@ -1098,8 +1185,10 @@ function App() {
                     : selected.mode === "media"
                       ? "Original media tracks with local assembly"
                       : selected.mode === "ranged"
-                        ? "Verified byte ranges"
-                        : "Single stream"}
+                        ? "Verified byte ranges, resumable"
+                        : selected.state === "queued"
+                          ? "Checked when it starts"
+                          : "One response; starts over if interrupted"}
                 </dd>
                 <dt>SHA-256</dt>
                 <dd>
@@ -1151,8 +1240,7 @@ function App() {
                     <p className="form-note">
                       Keeping saved bytes requires the expected SHA-256 entered
                       when adding this job and matching source details. Browser
-                      captures and media need a new download. Pause other
-                      downloads first.
+                      captures and media need a new download.
                     </p>
                     <button
                       className="secondary"
@@ -1236,17 +1324,27 @@ function App() {
               onChange={(e) => setReplayable(e.target.checked)}
             />
             <span>
-              Allow probing and parallel requests
+              Fast, resumable download
               <small>
-                For reusable file links. Leave off for one-time download links.
+                Uses several connections and can continue after a pause. Turn
+                this off only for a link that works exactly once.
               </small>
             </span>
           </label>
-          <p className="form-note">
-            Added jobs can start automatically while the queue is running.
-            Otherwise, choose Start when you’re ready. Existing files are never
-            replaced automatically.
-          </p>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={startNow}
+              onChange={(e) => setStartNow(e.target.checked)}
+            />
+            <span>
+              Start right away
+              <small>
+                A running queue starts it either way. Existing files are never
+                replaced.
+              </small>
+            </span>
+          </label>
           {error && (
             <p className="inline-error" role="alert">
               {error}
@@ -1384,7 +1482,47 @@ function friendly(error: unknown): string {
     invalid_url: "Enter a valid file URL.",
     unsupported_protocol: "Use an HTTP or HTTPS file link.",
     engine_busy:
-      "A download is already running. Pause it before starting another.",
+      "This download is still finishing its last action. Try again in a moment.",
+    invalid_speed_limit: "Enter a speed limit in MB/s, or 0 for no limit.",
+    transfer_transport_failed:
+      "The connection to the server was lost or could not be made. Check the address and your internet connection, then choose Retry now.",
+    http_request_failed:
+      "The server refused this file. The link may have expired or need a sign-in. Get a fresh link and try again.",
+    server_unavailable:
+      "The server is having trouble. Your saved progress is kept; choose Retry now in a little while.",
+    tls_verification_failed:
+      "The server's security certificate could not be verified, so nothing was downloaded.",
+    insufficient_disk_space:
+      "There is not enough free space on that drive. Free some space or change the download location, then retry.",
+    storage_write_failed:
+      "The file could not be written. Check that the drive is connected and has free space, then retry.",
+    encoded_response_unsupported:
+      "The server only offers a compressed version of this response, which cannot be saved reliably.",
+    dns_resolution_failed:
+      "That server name could not be found. Check the address and your internet connection.",
+    too_many_redirects:
+      "The link redirects in a loop. Get a fresh link from the page.",
+    insecure_redirect:
+      "The secure link redirects to an insecure address, so it was stopped.",
+    invalid_content_length:
+      "The server sent a different amount of data than it promised. Choose Retry now to try again.",
+    invalid_content_range:
+      "The server answered with the wrong part of the file. Nothing was mixed; choose Retry now to try again.",
+    staging_missing:
+      "The partial file was removed. Choose Retry now to start again.",
+    media_component_failed:
+      "One of the video's parts could not be downloaded. Find the video again and add it as a new download.",
+    video_resolver_missing:
+      "Video page support is not installed with this copy of IDMXL.",
+    video_resolver_untrusted:
+      "The video page tools did not match this app version. Reinstall the complete package.",
+    video_resolver_failed: "The video page could not be read. Try again.",
+    video_resolver_timeout:
+      "The video page took too long to answer. Try again.",
+    video_page_unavailable:
+      "No video could be read from that page. It may be private, need a sign-in, or not be supported.",
+    video_page_no_formats:
+      "That page has no video format IDMXL can save without conversion.",
     resource_changed:
       "The source file changed. Start again to fetch a consistent version.",
     digest_mismatch:

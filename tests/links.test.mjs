@@ -6,9 +6,46 @@ const source = readFileSync(
   new URL("../apps/desktop/src/links.ts", import.meta.url),
   "utf8",
 );
-const { importableLinks } = await import(
-  `data:text/javascript;base64,${Buffer.from(ts.transpile(source, { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 })).toString("base64")}`
-);
+const load = (text) =>
+  import(
+    `data:text/javascript;base64,${Buffer.from(ts.transpile(text, { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 })).toString("base64")}`
+  );
+const { importableLinks } = await load(source);
+const { duration, limitToMegabytes, megabytesToLimit, waitingLabel } =
+  await load(
+    readFileSync(
+      new URL("../apps/desktop/src/format.ts", import.meta.url),
+      "utf8",
+    ),
+  );
+test("time left is readable at every scale", () => {
+  for (const [seconds, text] of [
+    [0, "0s"],
+    [59.2, "1m 00s"],
+    [249, "4m 09s"],
+    [3900, "1h 05m"],
+    [100000, "1d 03h"],
+    [NaN, ""],
+    [-1, ""],
+  ])
+    assert.equal(duration(seconds), text);
+});
+test("speed limits survive the round trip between MB/s and saved bytes", () => {
+  for (const text of ["0", "0.5", "2", "12.25"])
+    assert.equal(limitToMegabytes(megabytesToLimit(text)), text);
+  assert.equal(megabytesToLimit("1,5"), 1.5 * 1024 * 1024);
+  assert.equal(megabytesToLimit(""), 0);
+  // A tiny positive number must not silently become "no limit".
+  assert.equal(megabytesToLimit("0.0000001"), 1024);
+  for (const text of ["-1", "fast", "Infinity"])
+    assert.equal(megabytesToLimit(text), null);
+});
+test("a waiting download says what it is waiting for", () => {
+  assert.equal(waitingLabel(0), "Waiting for connection");
+  assert.equal(waitingLabel(429), "Waiting for server");
+  assert.equal(waitingLabel(undefined), "Waiting for server");
+  assert.equal(waitingLabel(502), "Server error, retrying");
+});
 test("URI-list imports preserve signed links, deduplicate and exclude comments, credentials and other protocols", () => {
   assert.equal(
     importableLinks(

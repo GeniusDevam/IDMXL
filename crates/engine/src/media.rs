@@ -1,6 +1,7 @@
 use crate::{
     AddJob, Engine, JobView, RunOptions, Store,
     manifests::{self, Piece, Track},
+    media_segments::Progress,
     platform,
 };
 use anyhow::{Context, Result, bail};
@@ -22,6 +23,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct MediaRequest {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
     pub selection: String,
     pub audio_selection: Option<String>,
     pub audio_url: Option<String>,
@@ -103,7 +106,12 @@ impl Store {
         if extension != request.container {
             bail!("media_extension_mismatch");
         }
-        let discovery = manifests::discover(&request.url, public_only)?;
+        let discovery = self.resolve_media(
+            &request.url,
+            public_only,
+            request.source_kind.as_deref(),
+            false,
+        )?;
         let selected = discovery
             .choices
             .iter()
@@ -115,7 +123,7 @@ impl Store {
                 return Ok(track.clone());
             }
             if discovery.kind == "hls" {
-                let variant = manifests::discover(&choice.url, public_only)?;
+                let variant = manifests::discover_as(&choice.url, public_only, Some("hls"))?;
                 let mut track = variant
                     .choices
                     .first()
@@ -136,6 +144,7 @@ impl Store {
                 Ok(track)
             } else {
                 Ok(Track {
+                    hints: None,
                     role: choice.role.clone(),
                     pieces: vec![Piece {
                         url: choice.url.clone(),
@@ -161,7 +170,8 @@ impl Store {
                 bail!("invalid_media_selection");
             }
             tracks.push(to_track(audio)?);
-        } else if selected.group.is_some()
+        } else if selected.role != "audio"
+            && (selected.group.is_some() || discovery.kind == "page" && selected.role == "video")
             && discovery
                 .choices
                 .iter()
@@ -176,6 +186,7 @@ impl Store {
             platform::checked_url(&audio)?;
             tracks[0].role = "video".into();
             tracks.push(Track {
+                hints: None,
                 role: "audio".into(),
                 pieces: vec![Piece {
                     url: audio,
@@ -212,48 +223,52 @@ impl Store {
             .context("invalid_destination")?
             .join(format!(".idmxl-media-{}", parent.id));
         std::fs::create_dir(&workspace).context("media_workspace_changed")?;
-        let mut sources: HashMap<String, String> = HashMap::new();
+        let replayable = discovery.kind != "direct";
+        let mut indexes: HashMap<String, usize> = HashMap::new();
+        let mut sources = Vec::new();
+        for track in &tracks {
+            for piece in &track.pieces {
+                if indexes.contains_key(&piece.url) {
+                    continue;
+                }
+                let context = track
+                    .hints
+                    .as_ref()
+                    .map(|hints| -> Result<_> {
+                        Ok(crate::request_context::RequestContext {
+                            origin: platform::checked_url(&piece.url)?
+                                .origin()
+                                .ascii_serialization(),
+                            headers: hints.headers.clone(),
+                            max_request_bytes: hints.max_request_bytes,
+                            not_before: hints.not_before,
+                            ..Default::default()
+                        })
+                    })
+                    .transpose()?;
+                indexes.insert(piece.url.clone(), sources.len());
+                sources.push((piece.url.clone(), context));
+            }
+        }
+        let children =
+            self.insert_components(&parent.id, &workspace, &sources, public_only, replayable)?;
         let mut saved = Vec::new();
         for track in tracks {
-            let mut pieces = Vec::new();
-            for piece in track.pieces {
-                let child = if let Some(id) = sources.get(&piece.url) {
-                    id.clone()
-                } else {
-                    let component = self.insert(
-                        AddJob {
-                            url: piece.url.clone(),
-                            destination: workspace.join(format!("source-{}.media", sources.len())),
-                            replayable: discovery.kind != "direct",
-                            expected_sha256: None,
-                        },
-                        None,
-                        false,
-                        "Default",
-                        None,
-                        Some("media_component"),
-                    )?;
-                    self.db.execute(
-                        "INSERT INTO media_components VALUES(?1,?2)",
-                        params![component.id, parent.id],
-                    )?;
-                    if public_only {
-                        self.db.execute(
-                            "UPDATE jobs SET public_only=1 WHERE id=?1",
-                            [&component.id],
-                        )?;
-                    }
-                    sources.insert(piece.url, component.id.clone());
-                    component.id
-                };
-                pieces.push(SavedPiece {
-                    job: child,
+            let pieces = track
+                .pieces
+                .into_iter()
+                .map(|piece| SavedPiece {
+                    job: children[indexes[&piece.url]].clone(),
                     range: piece.range,
-                });
-            }
+                })
+                .collect();
             saved.push(SavedTrack {
                 role: track.role,
-                flavor: discovery.kind.clone(),
+                flavor: if discovery.kind == "page" {
+                    "direct".into()
+                } else {
+                    discovery.kind.clone()
+                },
                 pieces,
                 width: track.width,
                 height: track.height,
@@ -281,6 +296,17 @@ impl Store {
             "UPDATE jobs SET state='queued',requested='run',mode='media' WHERE id=?1",
             [&parent.id],
         )?;
+        if replayable {
+            // Its tracks and segments follow the same ceiling as ordinary files.
+            tx.execute(
+                "UPDATE policies SET connections=8 WHERE job_id=?1",
+                [&parent.id],
+            )?;
+            tx.execute(
+                "INSERT INTO settings VALUES(?1,'true') ON CONFLICT(key) DO UPDATE SET value='true'",
+                [format!("adaptive:{}", parent.id)],
+            )?;
+        }
         tx.commit()?;
         self.view(&parent.id)
     }
@@ -290,6 +316,27 @@ impl Store {
             [id],
             |r| r.get(0),
         )?)
+    }
+    /// Totals of the saved components plus what is still on its way to disk.
+    /// Segment sizes are unknown until they arrive, so the total is an estimate
+    /// from the finished ones; publication replaces it with the exact size.
+    fn media_progress(&self, parent: &str, received: u64, speed: u64) -> Result<()> {
+        let (durable, arrived, rate, done, count, known): (u64, u64, u64, u64, u64, Option<u64>) =
+            self.db
+                .prepare_cached("SELECT COALESCE(SUM(j.durable),0),COALESCE(SUM(MAX(j.received,j.durable)),0),COALESCE(SUM(j.speed),0),COALESCE(SUM(j.state='completed'),0),COUNT(*),CASE WHEN COUNT(j.total)=COUNT(*) THEN SUM(j.total) END FROM media_components c JOIN jobs j ON j.id=c.job_id WHERE c.parent_id=?1")?
+                .query_row([parent], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?;
+        let received = arrived + received;
+        let speed = rate + speed;
+        let total = known
+            .or_else(|| (done >= 5).then(|| durable / done * count))
+            .map(|n| n.max(received));
+        let eta = total
+            .filter(|_| speed > 0)
+            .map(|n| (n - received).div_ceil(speed));
+        self.progress_execute("UPDATE jobs SET durable=?2,received=?3,speed=?4,total=?5,eta=?6 WHERE id=?1 AND state='downloading'",
+            params![parent, durable, received, speed, total, eta])
     }
     pub fn media_details(&self, id: &str) -> Result<Option<serde_json::Value>> {
         let encoded: Option<Vec<u8>> = self
@@ -337,6 +384,8 @@ pub(crate) fn execute(engine: &Engine, id: &str, options: &RunOptions) -> Result
     let external = options.stop.clone();
     let directory = engine.store.directory.clone();
     let parent = id.to_owned();
+    let progress = Arc::new(Progress::default());
+    let uncommitted = progress.clone();
     let monitor = std::thread::spawn(move || {
         if let Ok(store) = Store::open(&directory) {
             while !finished.load(Ordering::Relaxed) {
@@ -346,8 +395,16 @@ pub(crate) fn execute(engine: &Engine, id: &str, options: &RunOptions) -> Result
                     signal.store(true, Ordering::Relaxed);
                     break;
                 }
-                let _=store.db.execute("UPDATE jobs SET durable=(SELECT COALESCE(SUM(durable),0) FROM jobs WHERE id IN (SELECT job_id FROM media_components WHERE parent_id=?1)),received=(SELECT COALESCE(SUM(received),0) FROM jobs WHERE id IN (SELECT job_id FROM media_components WHERE parent_id=?1)),speed=(SELECT COALESCE(SUM(speed),0) FROM jobs WHERE id IN (SELECT job_id FROM media_components WHERE parent_id=?1)) WHERE id=?1 AND state IN ('downloading','verifying')",[&parent]);
-                std::thread::sleep(Duration::from_millis(100));
+                let _ = store.media_progress(
+                    &parent,
+                    uncommitted.received.load(Ordering::Relaxed),
+                    uncommitted.speed.load(Ordering::Relaxed),
+                );
+                for _ in 0..5 {
+                    if !finished.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
             }
         } else {
             signal.store(true, Ordering::Relaxed);
@@ -360,12 +417,18 @@ pub(crate) fn execute(engine: &Engine, id: &str, options: &RunOptions) -> Result
             stop: local_stop,
             ..options.clone()
         },
+        &progress,
     );
     done.store(true, Ordering::Relaxed);
     let _ = monitor.join();
     result
 }
-fn execute_inner(engine: &Engine, id: &str, options: &RunOptions) -> Result<()> {
+fn execute_inner(
+    engine: &Engine,
+    id: &str,
+    options: &RunOptions,
+    progress: &Progress,
+) -> Result<()> {
     let bytes: Vec<u8> =
         engine
             .store
@@ -386,6 +449,17 @@ fn execute_inner(engine: &Engine, id: &str, options: &RunOptions) -> Result<()> 
         q.query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
+    // Only parts of a segmented track. A track that is one file keeps its own
+    // ranged download, with whatever its site requires of each request.
+    let segments: Vec<String> = plan
+        .tracks
+        .iter()
+        .filter(|track| track.flavor != "direct" && track.pieces.len() > 1)
+        .flat_map(|track| &track.pieces)
+        .filter(|piece| piece.range.is_none())
+        .map(|piece| piece.job.clone())
+        .collect();
+    crate::media_segments::fetch(engine, &segments, options, progress)?;
     for component in &components {
         if stopped(engine, id, options)? {
             bail!("transfer_interrupted");
@@ -411,6 +485,7 @@ fn execute_inner(engine: &Engine, id: &str, options: &RunOptions) -> Result<()> 
                 }),
                 status,
                 invalid_retry_after: false,
+                paced: true,
             }
             .into());
         }
@@ -433,6 +508,12 @@ fn execute_inner(engine: &Engine, id: &str, options: &RunOptions) -> Result<()> 
     engine.store.state(id, "verifying", None)?;
     let (ffmpeg, ffprobe) = crate::media_helper::paths()?;
     crate::fault::point("before_media_assembly");
+    // Most tracks are one whole file and need no copy. Joined segments are checked
+    // while they are copied, so every byte is read once before remuxing.
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for piece in plan.tracks.iter().flat_map(|t| &t.pieces) {
+        *uses.entry(&piece.job).or_default() += 1;
+    }
     let mut verified = HashMap::new();
     for component in &components {
         let source = engine.store.get(component)?;
@@ -449,52 +530,81 @@ fn execute_inner(engine: &Engine, id: &str, options: &RunOptions) -> Result<()> 
             open.share_mode(1).custom_flags(0x00200000);
         }
         let file = open.open(&source.destination)?;
-        let size = file.metadata()?.len();
-        if source.actual_sha256.as_deref() != Some(platform::hash_extent(&file, 0, size)?.as_str())
-        {
-            bail!("media_verification_failed");
+        let digest = source.actual_sha256.context("media_verification_failed")?;
+        verified.insert(component.as_str(), (file, source.destination, digest));
+    }
+    let interrupted = || options.stop.load(Ordering::Relaxed);
+    let mut checked = std::collections::HashSet::new();
+    for track in &plan.tracks {
+        for piece in &track.pieces {
+            let whole_once = piece.range.is_none() && uses[piece.job.as_str()] == 1;
+            if track.pieces.len() > 1 && whole_once || !checked.insert(piece.job.as_str()) {
+                continue;
+            }
+            let (file, _, digest) = verified
+                .get(piece.job.as_str())
+                .context("media_component_failed")?;
+            if platform::hash_extent(file, 0, file.metadata()?.len())? != *digest {
+                bail!("media_verification_failed");
+            }
+            if interrupted() {
+                bail!("transfer_interrupted");
+            }
         }
-        verified.insert(component.clone(), file);
     }
     let mut input_files = Vec::new();
     let mut input_metadata = Vec::new();
     for (index, track) in plan.tracks.iter().enumerate() {
         checked_workspace(&plan.workspace)?;
-        let name = format!("track-{index}-{}.media", uuid::Uuid::new_v4());
+        let single = match track.pieces.as_slice() {
+            [piece] if piece.range.is_none() => verified
+                .get(piece.job.as_str())
+                .and_then(|(_, path, _)| path.file_name()?.to_str())
+                .map(str::to_owned),
+            _ => None,
+        };
+        let name =
+            single.unwrap_or_else(|| format!("track-{index}-{}.media", uuid::Uuid::new_v4()));
         let path = plan.workspace.join(&name);
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        for piece in &track.pieces {
-            if stopped(engine, id, options)? {
-                bail!("transfer_interrupted");
-            }
-            let mut input = verified
-                .get(&piece.job)
-                .context("media_component_failed")?
-                .try_clone()?;
-            let size = input.metadata()?.len();
-            let (offset, length) = piece.range.unwrap_or((0, size));
-            if offset.checked_add(length).is_none_or(|end| end > size) {
-                bail!("invalid_media_range");
-            }
-            input.seek(SeekFrom::Start(offset))?;
-            let mut bounded = input.take(length);
-            let mut buffer = [0u8; 65536];
-            loop {
-                if stopped(engine, id, options)? {
-                    bail!("transfer_interrupted");
+        if name.starts_with("track-") {
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            let mut buffer = vec![0u8; 1024 * 1024];
+            for piece in &track.pieces {
+                let (file, _, digest) = verified
+                    .get(piece.job.as_str())
+                    .context("media_component_failed")?;
+                let mut input = file.try_clone()?;
+                let size = input.metadata()?.len();
+                let (offset, length) = piece.range.unwrap_or((0, size));
+                if offset.checked_add(length).is_none_or(|end| end > size) {
+                    bail!("invalid_media_range");
                 }
-                let count = bounded.read(&mut buffer)?;
-                if count == 0 {
-                    break;
+                let mut hash =
+                    (!checked.contains(piece.job.as_str())).then(crate::hash::Sha256::new);
+                input.seek(SeekFrom::Start(offset))?;
+                let mut bounded = input.take(length);
+                loop {
+                    if interrupted() {
+                        bail!("transfer_interrupted");
+                    }
+                    let count = bounded.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    if let Some(hash) = &mut hash {
+                        hash.update(&buffer[..count]);
+                    }
+                    output.write_all(&buffer[..count])?;
                 }
-                output.write_all(&buffer[..count])?;
+                if hash.is_some_and(|mut h| h.finish() != *digest) {
+                    bail!("media_verification_failed");
+                }
             }
+            output.sync_all()?;
         }
-        output.sync_all()?;
-        drop(output);
         crate::media_helper::validate_file_kind(&path, &track.flavor)?;
         let metadata =
             crate::media_helper::probe(&ffprobe, &plan.workspace, &name, options.stop.clone())?;

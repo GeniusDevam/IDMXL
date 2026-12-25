@@ -22,7 +22,7 @@ Create the destination folder first. Existing files are never silently replaced.
 .\target\debug\idmxl.exe queue-limit 1048576
 ```
 
-Only one transfer runs at a time per profile; a second engine receives `engine_busy`. Cancelling a job preserves partial data and prevents that job from running again. The CLI does not delete download or partial files.
+Different jobs can run at the same time; a second engine for the same job receives `engine_busy`. `queue-parallel 1` to `8` sets how many the queue runs together (three by default). Cancelling a job preserves partial data and prevents that job from running again. The CLI does not delete download or partial files.
 
 State defaults to `%LOCALAPPDATA%\IDMXL`. Use the global `--state-dir <folder>` option for an isolated profile. `doctor` reports the linked engine capabilities.
 
@@ -30,7 +30,7 @@ State defaults to `%LOCALAPPDATA%\IDMXL`. Use the global `--state-dir <folder>` 
 
 Use `add --url-stdin --output <path>` for URLs containing secret tokens so they are not placed in process arguments. On Windows, original and resolved source URLs are protected with user-scoped DPAPI. History/UI remove query strings and fragments. Do not put credentials in the URL path; password-bearing URLs are rejected. This does not protect against malicious code running as the same Windows user.
 
-Pass `--sha256 <trusted-digest>` to `add` when a trusted expected hash is available. Without `--replayable`, IDMXL skips probing and uses one body request; interrupted jobs restart safely. Reusable links require strong identity and valid ranges before saved bytes can be resumed. Missing or weak validators cause sequential fallback.
+Pass `--sha256 <trusted-digest>` to `add` when a trusted expected hash is available. Without `--replayable`, IDMXL skips probing and uses one body request; interrupted jobs restart safely. Reusable links need valid ranges and a strong ETag or strong Last-Modified date before saved bytes can be resumed. Otherwise the file uses one response.
 
 ## Saved policies
 
@@ -44,4 +44,4 @@ Rate changes apply when a job starts. Schedules run while the logged-in queue wo
 
 `refresh-source <job-id>` accepts a JSON object with a `url` field on stdin. The ordinary job must be paused, failed or queued and the engine must be idle. Browser capture and media jobs require a new job.
 
-With no saved bytes, the replacement can be used on the next run. Keeping saved bytes requires the original expected SHA-256, the same origin/path, no HTTPS downgrade, a matching strong ETag, exact length and a valid range probe. Rejection leaves the old source and checkpoints intact. See [EVERYDAY-RELEASE.md](EVERYDAY-RELEASE.md).
+With no saved bytes, the replacement can be used on the next run. Keeping saved bytes requires the original expected SHA-256, the same origin/path, no HTTPS downgrade, a matching strong ETag or date, exact length and a valid range probe. Rejection leaves the old source and checkpoints intact. See [EVERYDAY-RELEASE.md](EVERYDAY-RELEASE.md).

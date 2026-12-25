@@ -1,10 +1,11 @@
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     path::PathBuf,
+    rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -55,14 +56,19 @@ impl Default for RunOptions {
 
 pub struct Engine {
     pub store: Store,
-    sessions: RefCell<HashMap<String, TransferSession>>,
+    // Shared by the scheduler's workers, so any of them can resume a retained job.
+    sessions: Sessions,
+    // Idle connections outlive one job. Browser-initiated requests are limited to
+    // public addresses, so they never share a pool with explicit desktop jobs.
+    clients: RefCell<[Option<Rc<Multi>>; 2]>,
 }
+pub(crate) type Sessions = Arc<Mutex<HashMap<String, TransferSession>>>;
 
 // Only the owning process may reuse validation. The Windows staging handle
 // denies writes/deletion for its entire lifetime, including cooldowns/yields.
 // A separate job lease prevents another worker from changing its DB state
 // while the profile-wide engine lock is released for other downloads.
-struct TransferSession {
+pub(crate) struct TransferSession {
     _lease: File,
     range: Option<RangeSession>,
     used: Instant,
@@ -98,16 +104,88 @@ struct Work {
     ready: Instant,
     accounted: u64,
 }
+impl Work {
+    fn new(offset: u64, length: u64) -> Self {
+        Self {
+            offset,
+            length,
+            attempt: 0,
+            ready: Instant::now(),
+            accounted: 0,
+        }
+    }
+}
+
+struct Active {
+    handle: Easy2Handle<Receiver>,
+    task: Work,
+    started: Instant,
+    sampled: Instant,
+    seen: u64,
+    rate: f64,
+}
+impl Active {
+    fn sample(&mut self) {
+        let elapsed = self.sampled.elapsed().as_secs_f64();
+        if elapsed >= 1. {
+            let bytes = self.handle.get_ref().bytes;
+            self.rate = (bytes - self.seen) as f64 / elapsed;
+            self.seen = bytes;
+            self.sampled = Instant::now();
+        }
+    }
+}
+
+/// Smallest piece worth another request, and the shortest wait worth avoiding.
+const SPLIT_BLOCKS: u64 = 4;
+const SPLIT_SECONDS: f64 = 3.;
+
+/// How much of a response its own connection should keep when an idle one can
+/// take the rest. A silent connection keeps only the block it is receiving.
+fn split_point(received_blocks: u64, length: u64, rate: f64, age: Duration) -> Option<u64> {
+    let remaining = length.checked_sub(received_blocks)?;
+    if remaining < SPLIT_BLOCKS * BLOCK || age < Duration::from_millis(1500) {
+        return None;
+    }
+    if rate < 1. {
+        return (age >= Duration::from_secs(5)).then_some(received_blocks + BLOCK);
+    }
+    (remaining as f64 / rate >= SPLIT_SECONDS)
+        .then(|| received_blocks + (remaining / 2).next_multiple_of(BLOCK))
+}
+
+/// Controls are a database read; a short interval keeps them responsive without
+/// a query for every network wakeup.
+struct StopCheck {
+    last: Option<Instant>,
+}
+impl StopCheck {
+    fn check(&mut self, engine: &Engine, id: &str, options: &RunOptions) -> Result<bool> {
+        if options.stop.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        if self
+            .last
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(50))
+        {
+            return Ok(false);
+        }
+        self.last = Some(Instant::now());
+        engine.should_stop(id, options)
+    }
+}
 
 struct Meter {
     last: Instant,
     bytes: u64,
+    speed: f64,
 }
 impl Meter {
     fn new(bytes: u64) -> Self {
         Self {
             last: Instant::now(),
             bytes,
+            speed: 0.,
         }
     }
     fn update(&mut self, store: &Store, id: &str, received: u64, total: Option<u64>) -> Result<()> {
@@ -115,8 +193,15 @@ impl Meter {
         if elapsed < Duration::from_millis(250) {
             return Ok(());
         }
-        let speed = (received.saturating_sub(self.bytes) as f64 / elapsed.as_secs_f64()) as u64;
-        store.progress(id, received, speed, total)?;
+        let sample = received.saturating_sub(self.bytes) as f64 / elapsed.as_secs_f64();
+        // A quarter-second sample is mostly burst noise; about a second of memory
+        // keeps the displayed speed and time remaining readable.
+        self.speed = if self.speed == 0. {
+            sample
+        } else {
+            self.speed * 0.75 + sample * 0.25
+        };
+        store.progress(id, received, self.speed as u64, total)?;
         self.last = Instant::now();
         self.bytes = received;
         Ok(())
@@ -125,14 +210,32 @@ impl Meter {
 
 impl Engine {
     pub fn new(store: Store) -> Self {
+        Self::sharing(store, Sessions::default())
+    }
+    pub(crate) fn sharing(store: Store, sessions: Sessions) -> Self {
         Self {
             store,
-            sessions: RefCell::new(HashMap::new()),
+            sessions,
+            clients: RefCell::default(),
         }
+    }
+    pub(crate) fn sessions(&self) -> Sessions {
+        self.sessions.clone()
+    }
+    fn retained(&self) -> MutexGuard<'_, HashMap<String, TransferSession>> {
+        // Entries are only inserted or removed whole, so a panic cannot leave one half-built.
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    pub(crate) fn client(&self, public_only: bool) -> Result<Rc<Multi>> {
+        let slot = &mut self.clients.borrow_mut()[usize::from(public_only)];
+        if slot.is_none() {
+            *slot = Some(Rc::new(transport::client()?));
+        }
+        Ok(slot.clone().expect("client was just created"))
     }
 
     pub(crate) fn prune_sessions(&self) {
-        self.sessions.borrow_mut().retain(|id, _| {
+        self.retained().retain(|id, _| {
             let parent_running = self.store.db.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM media_components c JOIN jobs p ON p.id=c.parent_id WHERE c.job_id=?1 AND (p.requested IN ('paused','canceled') OR p.state IN ('failed','completed','canceled')))",
                 [id], |r| r.get::<_, bool>(0)).unwrap_or(false);
@@ -144,21 +247,12 @@ impl Engine {
     }
 
     pub(crate) fn release_sessions(&self) {
-        self.sessions.borrow_mut().clear();
+        self.retained().clear();
     }
 
-    /// Reconcile orphaned active states only while no transfer process owns the profile.
+    /// Reconcile active states whose transfer process is gone.
     pub fn reconcile(&self) -> Result<()> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.store.directory.join("engine.lock"))?;
-        if fs2::FileExt::try_lock_exclusive(&lock).is_ok() {
-            self.store.recover_active()?;
-        }
-        Ok(())
+        self.store.recover_active()
     }
 
     pub fn run(&self, id: &str, options: RunOptions) -> Result<JobView> {
@@ -215,13 +309,10 @@ impl Engine {
                         continue;
                     }
                 }
-                let lock = OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(self.store.directory.join("engine.lock"))?;
-                if let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
+                // Transfers share this lock, each owning its own job lease. Upgrades
+                // and backups take it exclusively, so they still need an idle engine.
+                let lock = self.store.lock_file("engine.lock")?;
+                if let Err(error) = fs2::FileExt::try_lock_shared(&lock) {
                     if recovering {
                         std::thread::sleep(Duration::from_millis(100));
                         continue;
@@ -262,24 +353,13 @@ impl Engine {
         metrics: &mut crate::performance::Metrics,
     ) -> Result<JobView> {
         self.prune_sessions();
-        let cached = self.sessions.borrow_mut().remove(id);
+        let cached = self.retained().remove(id);
         let mut session = if let Some(session) = cached {
             session
         } else {
-            let job = self.store.get(id)?;
-            let lease = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(
-                    self.store
-                        .directory
-                        .join(format!("transfer-{}.lock", job.id)),
-                )?;
-            fs2::FileExt::try_lock_exclusive(&lease).context("engine_busy")?;
+            self.store.get(id)?;
             TransferSession {
-                _lease: lease,
+                _lease: self.store.job_lease(id)?,
                 range: None,
                 used: Instant::now(),
             }
@@ -291,7 +371,7 @@ impl Engine {
             })
         {
             session.used = Instant::now();
-            let mut sessions = self.sessions.borrow_mut();
+            let mut sessions = self.retained();
             // Bound open handles and verification workers when many origins wait.
             if sessions.len() >= 8
                 && let Some(oldest) = sessions
@@ -302,6 +382,10 @@ impl Engine {
                 sessions.remove(&oldest);
             }
             sessions.insert(id.to_owned(), session);
+        } else if result.as_ref().is_ok_and(|view| view.state == "completed") {
+            // Nothing runs a finished job again; do not leave one lock file each.
+            drop(session);
+            let _ = std::fs::remove_file(self.store.job_lease_path(id));
         }
         result
     }
@@ -383,6 +467,7 @@ impl Engine {
                     "encoded_response_unsupported",
                     "http_request_failed",
                     "server_throttled",
+                    "server_unavailable",
                     "retry_exhausted",
                     "transfer_transport_failed",
                     "storage_write_failed",
@@ -467,19 +552,21 @@ impl Engine {
         let phase = Instant::now();
         let context = self.store.capture_context(id)?;
         let probe = if job.replayable {
-            Some(transport::probe_context(
-                &job.url,
-                options.stop.clone(),
-                job.public_only,
-                true,
-                context.as_ref(),
-            )?)
+            Some(self.probe_source(&job, options, context.as_ref())?)
         } else {
             None
         };
         metrics.probe_ms += crate::performance::milliseconds(phase);
         self.store.capture_identity(id, probe.as_ref())?;
-        let ranged = probe.as_ref().is_some_and(|p| p.ranged);
+        let one_response = format!("one_response:{id}");
+        let ranged = probe.as_ref().is_some_and(|p| p.ranged)
+            && !self.store.setting_bool(&one_response, false)?;
+        metrics.sequential_reason = match &probe {
+            _ if ranged => None,
+            None => Some("one_use_link"),
+            Some(p) if p.ranged => Some("inconsistent_ranges"),
+            Some(_) => Some("no_range_or_validator"),
+        };
         let resolved = probe
             .as_ref()
             .map(|p| p.resolved.as_str())
@@ -536,12 +623,31 @@ impl Engine {
             self.download_ranges(&job, file.clone(), options, metrics, &mut session.range)
         } else {
             self.download_sequential(&job, &resolved, file.clone(), options, metrics)
-                .map(|_| None)
         };
         metrics.download_ms += (crate::performance::milliseconds(phase)
             - (metrics.resume_validation_ms - prior_validation)
             - (metrics.verification_tail_ms - prior_verification))
             .max(0.);
+        // Some mirrors report different dates for the same file, and some servers
+        // honour ranges only for the probe. Take the whole file from one response
+        // instead of failing or mixing versions. A changed ETag is stronger
+        // evidence that the file really was replaced, so that is still reported.
+        let dated = etag.is_some_and(|v| v.starts_with(transport::DATE_VALIDATOR));
+        if ranged
+            && downloaded
+                .as_ref()
+                .is_err_and(|e| match e.to_string().as_str() {
+                    "range_ignored" => true,
+                    "resource_changed" | "invalid_content_range" => dated,
+                    _ => false,
+                })
+            && !self.should_stop(id, options)?
+        {
+            self.store.set_flag(&one_response)?;
+            session.range = None;
+            drop(file);
+            return self.transfer_file(id, options, metrics, session);
+        }
         let verified = downloaded?;
         if self.should_stop(id, options)? {
             file.sync_all()?;
@@ -594,6 +700,62 @@ impl Engine {
         self.store.complete(id)?;
         metrics.publication_ms = crate::performance::milliseconds(phase);
         Ok(())
+    }
+
+    /// Retry brief trouble before deciding anything about the link. A job that has
+    /// worked before then waits for its server; a new one reports the problem,
+    /// because a mistyped address should not wait for a day.
+    fn probe_source(
+        &self,
+        job: &Job,
+        options: &RunOptions,
+        context: Option<&crate::request_context::RequestContext>,
+    ) -> Result<transport::Probe> {
+        if let Some(at) = context.and_then(|c| c.not_before) {
+            // Seconds, normally already spent choosing a location. Bounded, because
+            // this comes from a website.
+            let limit = Instant::now() + Duration::from_secs(60);
+            while crate::store::now() < at && Instant::now() < limit {
+                if self.should_stop(&job.id, options)? {
+                    bail!("transfer_interrupted");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let client = self.client(job.public_only)?;
+        for attempt in 1u32.. {
+            let error = match transport::probe_with(
+                &client,
+                &job.url,
+                options.stop.clone(),
+                job.public_only,
+                true,
+                context,
+            ) {
+                Ok(probe) => return Ok(probe),
+                Err(error) => error,
+            };
+            let Some(event) = error.downcast_ref::<transport::Throttled>() else {
+                return Err(error);
+            };
+            if event.rate_limited() {
+                return Err(error);
+            }
+            if attempt >= 3 {
+                if job.resolved_url.is_none() {
+                    bail!("{}", event.code());
+                }
+                return Err(error);
+            }
+            let resume = Instant::now() + Duration::from_millis(300) * attempt * attempt;
+            while Instant::now() < resume {
+                if self.should_stop(&job.id, options)? {
+                    bail!("transfer_interrupted");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        unreachable!("the probe loop always returns")
     }
 
     fn download_ranges(
@@ -660,11 +822,13 @@ impl Engine {
         let mut accepted = durable;
         let mut ending = VecDeque::new();
         let mut meter = Meter::new(durable);
+        let mut stop = StopCheck { last: None };
         let mut pending: VecDeque<Work> = VecDeque::new();
         let mut cursor = 0;
-        let multi = Multi::new();
-        let mut active: HashMap<usize, (Easy2Handle<Receiver>, Work)> = HashMap::new();
-        let connections = if options.speed_limit_bytes > 0 {
+        let client = self.client(job.public_only)?;
+        let mut active: HashMap<usize, Active> = HashMap::new();
+        let requested = if options.speed_limit_bytes > 0 {
+            // Every connection needs at least one byte per second of the ceiling.
             options
                 .connections
                 .min(options.speed_limit_bytes.min(8) as usize)
@@ -676,7 +840,7 @@ impl Engine {
             .resolved_url
             .as_deref()
             .context("missing_resolved_url")?;
-        let connections = self.store.paced_connections(source, connections)?;
+        let mut connections = self.store.paced_connections(source, requested)?;
         let speed = if options.speed_limit_bytes > 0 {
             options.speed_limit_bytes / connections as u64
         } else {
@@ -688,10 +852,14 @@ impl Engine {
         let mut sample_time = Instant::now();
         let mut sample_bytes = durable;
         let mut admission_at = Instant::now() + self.store.admission_wait(source)?;
+        // Extra requests for a shorter tail are only polite to a relaxed origin.
+        let mut splitting = !self.store.origin_slowed(source)?;
+        let mut held: Option<transport::Throttled> = None;
+        let request_limit = context.as_ref().and_then(|c| c.max_request_bytes);
         let outcome = (|| -> Result<()> {
             while cursor < total || !pending.is_empty() || !active.is_empty() || !ending.is_empty()
             {
-                if self.should_stop(&job.id, options)? {
+                if stop.check(self, &job.id, options)? {
                     return Ok(());
                 }
                 // End markers must precede any retry data in the single writer
@@ -706,24 +874,20 @@ impl Engine {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
                 }
-                while active.len() < concurrency {
-                    if Instant::now() < admission_at {
-                        break;
+                while active.len() < concurrency && Instant::now() >= admission_at {
+                    while cursor < total && valid.contains_key(&cursor) {
+                        cursor += BLOCK.min(total - cursor);
                     }
                     let mut task = if let Some(index) =
                         pending.iter().position(|task| task.ready <= Instant::now())
                     {
                         pending.remove(index).expect("known retry index")
-                    } else if !pending.is_empty() {
-                        break;
-                    } else {
-                        while cursor < total && valid.contains_key(&cursor) {
-                            cursor += BLOCK.min(total - cursor);
+                    } else if cursor < total {
+                        let mut span =
+                            request_span(total, cursor, connections, options.request_mib);
+                        if let Some(limit) = request_limit {
+                            span = span.min((limit / BLOCK).max(1) * BLOCK);
                         }
-                        if cursor == total {
-                            break;
-                        }
-                        let span = request_span(total, cursor, connections, options.request_mib);
                         let mut length = BLOCK.min(total - cursor);
                         while length < span
                             && cursor + length < total
@@ -731,15 +895,17 @@ impl Engine {
                         {
                             length += BLOCK.min(total - cursor - length);
                         }
-                        let task = Work {
-                            offset: cursor,
-                            length,
-                            attempt: 0,
-                            ready: Instant::now(),
-                            accounted: 0,
-                        };
+                        let task = Work::new(cursor, length);
                         cursor += task.length;
                         task
+                    } else if splitting
+                        && pending.is_empty()
+                        && let Some(task) = split_slowest(&mut active)
+                    {
+                        metrics.range_splits += 1;
+                        task
+                    } else {
+                        break;
                     };
                     task.accounted = 0;
                     let phase = Instant::now();
@@ -755,12 +921,10 @@ impl Engine {
                         offset: task.offset,
                         length: task.length,
                         total,
-                        etag: job.etag.clone().context("missing_range_validator")?,
+                        validator: job.etag.clone().context("missing_range_validator")?,
                     };
                     let mut easy = transport::handle_context(
-                        job.resolved_url
-                            .as_deref()
-                            .context("missing_resolved_url")?,
+                        source,
                         mode,
                         Some(file.clone()),
                         options.stop.clone(),
@@ -774,24 +938,37 @@ impl Engine {
                     }
                     token += 1;
                     easy.get_mut().storage = Some(storage.target(token, task.offset, task.length));
-                    let mut handle = multi.add2(easy)?;
+                    let mut handle = client.add2(easy)?;
                     metrics.requests += 1;
                     handle.set_token(token)?;
-                    active.insert(token, (handle, task));
+                    active.insert(
+                        token,
+                        Active {
+                            handle,
+                            task,
+                            started: Instant::now(),
+                            sampled: Instant::now(),
+                            seen: 0,
+                            rate: 0.,
+                        },
+                    );
+                    metrics.peak_connections = metrics.peak_connections.max(active.len());
                     admission_at = Instant::now() + self.store.admit_request(source)?;
                 }
                 if storage.ready() {
-                    for (handle, _) in active.values_mut() {
-                        if handle.get_ref().disk_paused {
-                            handle.get_mut().disk_paused = false;
-                            handle.unpause_write()?;
+                    for lease in active.values_mut() {
+                        if lease.handle.get_ref().disk_paused {
+                            lease.handle.get_mut().disk_paused = false;
+                            lease.handle.unpause_write()?;
                         }
                     }
                 }
-                multi.perform()?;
-                for (handle, task) in active.values_mut() {
-                    accepted += handle.get_ref().block_bytes.saturating_sub(task.accounted);
-                    task.accounted = handle.get_ref().block_bytes;
+                client.perform()?;
+                for lease in active.values_mut() {
+                    let blocks = lease.handle.get_ref().block_bytes;
+                    accepted += blocks.saturating_sub(lease.task.accounted);
+                    lease.task.accounted = blocks;
+                    lease.sample();
                 }
                 for event in storage.events() {
                     let crate::storage::Event::Written(extent) = event;
@@ -805,9 +982,12 @@ impl Engine {
                 // Accepted complete blocks include queued data; partial blocks do not.
                 let partial: u64 = active
                     .values()
-                    .map(|(handle, _)| handle.get_ref().bytes - handle.get_ref().block_bytes)
+                    .map(|lease| lease.handle.get_ref().bytes - lease.handle.get_ref().block_bytes)
                     .sum();
                 let received = accepted.saturating_add(partial).min(total);
+                if received > durable {
+                    metrics.first_byte();
+                }
                 if let Some(controller) = adaptive.as_mut()
                     && sample_time.elapsed() >= Duration::from_secs(1)
                 {
@@ -815,119 +995,195 @@ impl Engine {
                         received.saturating_sub(sample_bytes) as f64
                             / sample_time.elapsed().as_secs_f64(),
                     );
-                    concurrency = controller.limit();
+                    concurrency = controller.limit().min(connections);
                     sample_time = Instant::now();
                     sample_bytes = received;
                 }
                 meter.update(&self.store, &job.id, received, Some(total))?;
                 let mut results = Vec::new();
-                multi.messages(|message| {
+                client.messages(|message| {
                     if let Some(result) = message.result()
                         && let Ok(token) = message.token()
                     {
                         results.push((token, result));
                     }
                 });
+                // A shortened response is finished once its own blocks are in.
+                let reported: HashSet<usize> = results.iter().map(|(token, _)| *token).collect();
+                results.extend(
+                    active
+                        .iter()
+                        .filter(|(token, lease)| {
+                            let receiver = lease.handle.get_ref();
+                            receiver.cap.is_some_and(|cap| receiver.bytes >= cap)
+                                && !reported.contains(token)
+                        })
+                        .map(|(token, _)| (*token, Ok(()))),
+                );
                 for (token, result) in results {
-                    let (handle, mut task) =
-                        active.remove(&token).context("unknown_transfer_token")?;
-                    let easy = multi.remove2(handle)?;
+                    let lease = active.remove(&token).context("unknown_transfer_token")?;
+                    let mut task = lease.task;
+                    let easy = client.remove2(lease.handle)?;
                     ending.push_back(token);
                     metrics.request(&easy);
                     let receiver = easy.get_ref();
                     metrics.response(receiver, task.attempt + 1, concurrency);
+                    if receiver.headers.status == 206
+                        && receiver.error.is_none()
+                        && receiver.bytes == task.length
+                    {
+                        self.store.successful_request(source)?;
+                        continue;
+                    }
+                    let code = result.as_ref().err().map(|e| e.code());
                     let error = receiver
                         .error
                         .or_else(|| {
-                            result.as_ref().err().map(|error| {
-                                if matches!(error.code(), 35 | 51 | 58 | 60 | 77) {
-                                    "tls_verification_failed"
-                                } else {
-                                    "transfer_transport_failed"
-                                }
-                            })
+                            let failure = result.as_ref().err()?;
+                            Some(transport::transport_error(failure))
                         })
-                        .or_else(|| {
-                            (receiver.headers.status != 206 || receiver.bytes != task.length)
-                                .then_some("invalid_content_length")
-                        });
-                    if let Some(error) = error {
-                        if error == "server_throttled" {
-                            // A server cooldown is not a permanent failure of
-                            // these immutable recovery blocks. Drain disk work
-                            // before the outer layer persists a waiting job.
-                            self.store.record_throttle(
-                                &job.id,
-                                job.generation,
-                                task.offset,
-                                task.length,
-                            )?;
-                            return Err(
-                                transport::Throttled::response(source, &receiver.headers).into()
-                            );
+                        .unwrap_or("invalid_content_length");
+                    // A fully written recovery block is immutable, even if a
+                    // later part of this HTTP response was interrupted.
+                    let kept = receiver.block_bytes.min(task.length);
+                    task.offset += kept;
+                    task.length -= kept;
+                    let unreachable = error == "transfer_transport_failed"
+                        && result
+                            .as_ref()
+                            .err()
+                            .is_some_and(transport::connectivity_error);
+                    if error == "server_throttled" {
+                        // A server cooldown is not a permanent failure of these
+                        // immutable recovery blocks.
+                        self.store.record_throttle(
+                            &job.id,
+                            job.generation,
+                            task.offset,
+                            task.length,
+                        )?;
+                        let mut event = transport::Throttled::response(source, &receiver.headers);
+                        splitting = false;
+                        if let Some(controller) = adaptive.as_mut() {
+                            controller.throttle();
                         }
-                        let retryable = error == "transfer_transport_failed"
-                            && result.as_ref().err().is_some_and(|e| {
-                                matches!(e.code(), 5 | 6 | 7 | 18 | 28 | 52 | 55 | 56)
-                            });
-                        if error != "transfer_interrupted" {
-                            task.attempt = self.store.failed_range(
-                                &job.id,
-                                job.generation,
-                                task.offset,
-                                task.length,
-                            )?;
+                        if active.is_empty() && held.is_none() {
+                            return Err(event.into());
                         }
-                        if retryable && task.attempt <= options.retries {
-                            let delay = transport_retry_delay(task.attempt);
-                            task.ready = Instant::now() + delay;
-                            // A fully written recovery block is immutable, even if a
-                            // later part of this HTTP response was interrupted.
-                            let accepted = receiver.block_bytes.min(task.length);
-                            task.offset += accepted;
-                            task.length -= accepted;
-                            if task.length == 0 {
-                                continue;
-                            }
-                            if let Some(controller) = adaptive.as_mut() {
-                                controller.throttle();
-                                concurrency = 1;
-                            }
-                            pending.push_back(task);
-                            continue;
-                        }
-                        bail!("{error}");
+                        // Other responses are still arriving. Dropping them would
+                        // idle the line for the whole cooldown and resend their
+                        // unfinished blocks, so only new requests wait.
+                        let delay = self.store.hold_origin(&job.url, &event)?;
+                        admission_at = admission_at.max(Instant::now() + delay);
+                        connections = self.store.paced_connections(source, requested)?;
+                        concurrency = adaptive.as_ref().map_or(connections, |t| t.limit());
+                        event.paced = true;
+                        metrics.throttle_holds += 1;
+                        held = Some(event);
+                        task.ready = admission_at;
+                        pending.push_back(task);
+                        continue;
                     }
-                    self.store.successful_request(source)?;
+                    if error == "server_unavailable" || unreachable {
+                        self.store.record_throttle(
+                            &job.id,
+                            job.generation,
+                            task.offset,
+                            task.length,
+                        )?;
+                        if kept > 0 {
+                            task.attempt = 0;
+                        }
+                        task.attempt += 1;
+                        let advised = retry_after(&receiver.headers).unwrap_or_default();
+                        if advised > Duration::from_secs(30)
+                            || (active.is_empty() && task.attempt > options.retries.max(1) + 2)
+                        {
+                            return Err(if unreachable {
+                                transport::Throttled::unreachable(source)
+                            } else {
+                                transport::Throttled::response(source, &receiver.headers)
+                            }
+                            .into());
+                        }
+                        if let Some(controller) = adaptive.as_mut() {
+                            controller.back_off();
+                            concurrency = controller.limit().min(connections);
+                        }
+                        task.ready = Instant::now() + advised.max(transient_delay(task.attempt));
+                        pending.push_back(task);
+                        continue;
+                    }
+                    if error == "range_ignored" && task.attempt < 3 {
+                        self.store.record_throttle(
+                            &job.id,
+                            job.generation,
+                            task.offset,
+                            task.length,
+                        )?;
+                        task.attempt += 1;
+                        task.ready = Instant::now() + transient_delay(task.attempt);
+                        pending.push_back(task);
+                        continue;
+                    }
+                    let retryable =
+                        error == "transfer_transport_failed" && matches!(code, Some(18 | 52));
+                    if error != "transfer_interrupted" {
+                        // Charge the block where the response stopped. Later blocks
+                        // were never reached; charging them would let a server that
+                        // limits each connection exhaust a file that is progressing.
+                        task.attempt = self.store.failed_range(
+                            &job.id,
+                            job.generation,
+                            task.offset,
+                            task.length.min(BLOCK),
+                        )?;
+                    }
+                    if retryable && task.attempt <= options.retries {
+                        if let Some(controller) = adaptive.as_mut() {
+                            controller.back_off();
+                            concurrency = controller.limit().min(connections);
+                        }
+                        task.ready = Instant::now() + transport_retry_delay(task.attempt);
+                        pending.push_back(task);
+                        continue;
+                    }
+                    bail!("{error}");
                 }
-                let ready = Instant::now() >= admission_at
-                    && (pending.iter().any(|w| w.ready <= Instant::now())
-                        || (pending.is_empty() && cursor < total));
-                if active.len() < concurrency && ready {
+                if let Some(event) = &held {
+                    let remaining = admission_at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        held = None;
+                    } else if active.is_empty() && remaining > Duration::from_secs(5) {
+                        // Nothing left to receive: let another job use the time.
+                        let mut event = event.clone();
+                        event.delay = Some(remaining);
+                        return Err(event.into());
+                    }
+                }
+                let next = if active.len() >= concurrency {
+                    None
+                } else {
+                    let retry = pending.iter().map(|w| w.ready).min();
+                    let fresh = (cursor < total).then_some(admission_at);
+                    retry.into_iter().chain(fresh).min()
+                }
+                .map_or(Duration::from_millis(100), |at| {
+                    at.max(admission_at)
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100))
+                });
+                if next.is_zero() {
                     continue;
                 }
-                if !active.is_empty() && active.values().all(|(h, _)| h.get_ref().disk_paused) {
+                if active.is_empty() {
+                    std::thread::sleep(next);
+                } else if active.values().all(|a| a.handle.get_ref().disk_paused) {
                     std::thread::sleep(Duration::from_millis(2));
-                } else if !active.is_empty() {
-                    multi.wait(&mut [], Duration::from_millis(100))?;
-                } else if !pending.is_empty() {
-                    let ready = pending
-                        .iter()
-                        .map(|w| w.ready)
-                        .min()
-                        .unwrap()
-                        .max(admission_at);
-                    std::thread::sleep(
-                        ready
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(100)),
-                    );
-                } else if cursor < total {
-                    std::thread::sleep(
-                        admission_at
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(100)),
-                    );
+                } else {
+                    // Unlike wait(), poll() really sleeps when a speed limit leaves
+                    // no socket to watch.
+                    client.poll(&mut [], next)?;
                 }
             }
             Ok(())
@@ -972,9 +1228,6 @@ impl Engine {
             return Ok(None);
         }
         outcome?;
-        if self.should_stop(&job.id, options)? {
-            return Ok(None);
-        }
         if prefix != total || written != total {
             bail!("verification_incomplete");
         }
@@ -984,6 +1237,8 @@ impl Engine {
         Ok(Some(digest))
     }
 
+    /// One response for the whole file. The digest is read back from disk while
+    /// the response is still arriving, so no second pass follows the download.
     fn download_sequential(
         &self,
         job: &Job,
@@ -991,9 +1246,15 @@ impl Engine {
         file: Arc<File>,
         options: &RunOptions,
         metrics: &mut crate::performance::Metrics,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let mut resolved = url.to_owned();
         let context = self.store.capture_context(&job.id)?;
+        let reader = File::open(&job.staging)?;
+        if platform::file_id(&reader)? != platform::file_id(&file)? {
+            bail!("staging_identity_mismatch");
+        }
+        let verifier = crate::verification::Verifier::new(reader);
+        let client = self.client(job.public_only)?;
         for _ in 0..=5 {
             self.store
                 .start_request(&job.id, job.generation, 0, -1, u32::MAX)?;
@@ -1010,17 +1271,23 @@ impl Engine {
             if let Some(version) = options.http_version {
                 easy.http_version(version)?;
             }
-            let multi = Multi::new();
-            let handle = multi.add2(easy)?;
+            let handle = client.add2(easy)?;
             metrics.requests += 1;
+            metrics.peak_connections = metrics.peak_connections.max(1);
             let mut meter = Meter::new(0);
+            let mut stop = StopCheck { last: None };
             loop {
-                if self.should_stop(&job.id, options)? {
-                    return Ok(());
+                if stop.check(self, &job.id, options)? {
+                    return Ok(None);
                 }
-                let running = multi.perform()?;
+                let running = client.perform()?;
                 let receiver = handle.get_ref();
                 if receiver.headers.status == 200 && receiver.error.is_none() {
+                    // The callback has already written these bytes to the file.
+                    verifier.advance(receiver.bytes);
+                    if receiver.bytes > 0 {
+                        metrics.first_byte();
+                    }
                     meter.update(
                         &self.store,
                         &job.id,
@@ -1031,35 +1298,25 @@ impl Engine {
                 if running == 0 {
                     break;
                 }
-                multi.wait(&mut [], Duration::from_millis(100))?;
+                client.poll(&mut [], Duration::from_millis(100))?;
             }
             let mut result = Ok(());
-            multi.messages(|message| {
+            client.messages(|message| {
                 if let Some(r) = message.result() {
                     result = r;
                 }
             });
-            let easy = multi.remove2(handle)?;
+            let mut easy = client.remove2(handle)?;
             metrics.request(&easy);
-            let receiver = easy.get_ref();
+            let receiver = easy.get_mut();
             metrics.response(receiver, 1, 1);
             if let Some(error) = receiver.error {
-                if error == "server_throttled" {
+                if matches!(error, "server_throttled" | "server_unavailable") {
                     self.store.record_throttle(&job.id, job.generation, 0, 0)?;
                     return Err(transport::Throttled::response(&resolved, &receiver.headers).into());
                 }
                 if error != "transfer_interrupted" {
                     self.store.failed_request(&job.id, job.generation, 0, -1)?;
-                }
-                if error == "server_throttled"
-                    && let Some(delay) = receiver
-                        .headers
-                        .fields
-                        .get("retry-after")
-                        .and_then(|n| server_delay(n))
-                {
-                    self.store.defer_origin(&job.url, delay)?;
-                    self.store.defer_origin(&resolved, delay)?;
                 }
                 bail!("{error}");
             }
@@ -1082,7 +1339,17 @@ impl Engine {
             }
             if let Err(error) = result {
                 self.store.failed_request(&job.id, job.generation, 0, -1)?;
-                bail!("{}", transport::transport_error(&error));
+                let code = transport::transport_error(&error);
+                // A reusable link can start over by itself, but each attempt costs
+                // the whole file, so stop after the job's ordinary retry count.
+                let attempts = self.store.recovery_info(&job.id)?.map_or(0, |r| r.1);
+                if job.replayable
+                    && code == "transfer_transport_failed"
+                    && attempts < options.retries
+                {
+                    return Err(transport::Throttled::unreachable(&resolved).into());
+                }
+                bail!("{code}");
             }
             if status != 200
                 || receiver
@@ -1094,16 +1361,23 @@ impl Engine {
             }
             file.set_len(receiver.bytes)?;
             file.sync_all()?;
+            let digest = receiver.digest();
             self.store.checkpoint(
                 &job.id,
                 job.generation,
                 &Extent {
                     offset: 0,
                     length: receiver.bytes,
-                    digest: receiver.digest(),
+                    digest: digest.clone(),
                 },
             )?;
-            return Ok(());
+            let phase = Instant::now();
+            let verified = verifier.finish(receiver.bytes)?;
+            metrics.verification_tail_ms += crate::performance::milliseconds(phase);
+            if verified != digest {
+                bail!("storage_write_failed");
+            }
+            return Ok(Some(verified));
         }
         bail!("too_many_redirects")
     }
@@ -1151,6 +1425,10 @@ impl Engine {
     }
 }
 
+fn retry_after(headers: &transport::Headers) -> Option<Duration> {
+    server_delay(headers.fields.get("retry-after")?)
+}
+
 fn staging_options(create: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(create);
@@ -1168,15 +1446,45 @@ fn request_span(total: u64, cursor: u64, connections: usize, override_mib: Optio
     if let Some(mib) = override_mib {
         return u64::from(mib) * BLOCK;
     }
-    if total < 32 * BLOCK {
-        return BLOCK;
-    }
     // Shrink toward the tail so a slow final lease cannot monopolize the work.
     let blocks = (total - cursor).div_ceil(BLOCK);
     // Large network leases do not change the one-MiB crash recovery blocks or
     // bounded writer buffers. Fewer requests also reduce per-origin throttling.
     let maximum = if total >= 512 * BLOCK { 128 } else { 16 };
-    (blocks.div_ceil((connections * 2) as u64)).clamp(4, maximum) * BLOCK
+    let minimum = if total >= 32 * BLOCK { 4 } else { 1 };
+    (blocks.div_ceil((connections * 2) as u64)).clamp(minimum, maximum) * BLOCK
+}
+
+/// Give the longest remaining response's far half to an idle connection.
+fn split_slowest(active: &mut HashMap<usize, Active>) -> Option<Work> {
+    let (point, lease) = active
+        .values_mut()
+        .filter_map(|lease| {
+            let received = lease.handle.get_ref().block_bytes;
+            split_point(
+                received,
+                lease.task.length,
+                lease.rate,
+                lease.started.elapsed(),
+            )
+            .map(|point| {
+                let wait = (lease.task.length - received) as f64 / lease.rate.max(1.);
+                (wait, point, lease)
+            })
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, point, lease)| (point, lease))?;
+    let taken = Work::new(lease.task.offset + point, lease.task.length - point);
+    lease.task.length = point;
+    lease.handle.get_mut().cap = Some(point);
+    Some(taken)
+}
+
+/// Half a second, doubling to thirty, with jitter so segments do not retry together.
+pub(crate) fn transient_delay(attempt: u32) -> Duration {
+    let base = 500u64 << attempt.saturating_sub(1).min(6);
+    let jitter = (uuid::Uuid::new_v4().as_u128() % 250) as u64;
+    Duration::from_millis(base.min(30_000) + jitter)
 }
 
 fn transport_retry_delay(attempt: u32) -> Duration {
@@ -1203,9 +1511,32 @@ mod tests {
     #[test]
     fn request_spans_shrink_at_tail_and_preserve_small_file_behavior() {
         assert_eq!(request_span(3 * BLOCK, 0, 4, None), BLOCK);
+        assert_eq!(request_span(20 * BLOCK, 0, 4, None), 3 * BLOCK);
+        assert_eq!(request_span(20 * BLOCK, 18 * BLOCK, 4, None), BLOCK);
         assert_eq!(request_span(1024 * BLOCK, 0, 4, None), 128 * BLOCK);
         assert_eq!(request_span(1024 * BLOCK, 1023 * BLOCK, 4, None), 4 * BLOCK);
         assert_eq!(request_span(1024 * BLOCK, 0, 4, Some(8)), 8 * BLOCK);
+    }
+    #[test]
+    fn only_a_worthwhile_tail_is_split_on_a_recovery_block() {
+        let old = Duration::from_secs(10);
+        let mib = BLOCK as f64;
+        // 64 MiB left at 1 MiB/s: hand over the far half.
+        assert_eq!(
+            split_point(0, 64 * BLOCK, mib, old),
+            Some(32 * BLOCK),
+            "half"
+        );
+        assert_eq!(split_point(BLOCK, 10 * BLOCK, mib, old), Some(6 * BLOCK));
+        // Nearly finished, too small, or too new to judge.
+        assert_eq!(split_point(0, 64 * BLOCK, 60. * mib, old), None);
+        assert_eq!(split_point(0, 3 * BLOCK, 0., old), None);
+        assert_eq!(split_point(0, 64 * BLOCK, 0., Duration::from_secs(1)), None);
+        // A silent connection keeps only the block it is on.
+        assert_eq!(split_point(5 * BLOCK, 64 * BLOCK, 0., old), Some(6 * BLOCK));
+        // An uneven final length still splits on a block boundary.
+        let point = split_point(0, 9 * BLOCK + 77, mib, old).unwrap();
+        assert!(point.is_multiple_of(BLOCK) && point < 9 * BLOCK);
     }
     use crate::AddJob;
     #[test]

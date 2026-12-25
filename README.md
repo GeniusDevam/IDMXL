@@ -2,7 +2,7 @@
 
 **A Windows download manager for files, torrents and supported video/audio streams.** IDMXL combines a desktop interface, a persistent download queue, safe resume checks and optional browser integration. It uses a Rust/libcurl engine with a Tauri/React interface.
 
-**Status: 0.2.0 development preview for Windows 11 x64.** Everyday downloads and a defined media subset are implemented. This is an independent project; it is not affiliated with Internet Download Manager and does not provide full IDM feature parity.
+**Status: 0.3.0 development preview for Windows 11 x64.** Everyday downloads and a defined media subset are implemented. This is an independent project; it is not affiliated with Internet Download Manager and does not provide full IDM feature parity.
 
 ## Features
 
@@ -20,6 +20,7 @@
 | Completion alerts | Optional Windows notifications while the interface is running; disabled by default. |
 | Browser integration | An unpacked extension for Edge and Chrome: native capture over 1 MB, session-aware GET transfers, one destination chooser, independent progress and controls, torrent/magnet handoff and media discovery. No capture receipt popup or continuing Chrome transfer after successful handoff. |
 | Torrents | Magnet links, local/URL torrent files, v1/v2/hybrid, file selection and priorities, trackers, DHT/PEX/LSD, TCP/uTP, encryption, web seeds, parallel queues, seeding limits, background pause/resume and crash recheck, relocation, export and creation. [Torrent guide](docs/TORRENTS.md). |
+| Video grabber | Detect direct videos and supported HLS/DASH streams in the browser. With the video-page tools, look up YouTube tracks and try other HTTPS video pages. Choose the available quality, audio and save location. [Video guide](docs/VIDEO-GRABBER.md). |
 | Video and audio | Direct media, restricted clear HLS VOD and static DASH; exact track selection, audio-only output and verified assembly without re-encoding or upscaling. |
 | Local state | SQLite history and Windows user-scoped protection for source URLs. Python is not required to run the built application. |
 
@@ -103,7 +104,9 @@ Load `extensions/edge` as an unpacked extension in an Edge or Chrome development
 
 Right-click a public file link and choose **Queue link in IDMXL**. The application must be built or installed and registered with that exact extension ID. Run registration from a normal Windows PowerShell session. Restart the browser fully after setup if its connection check cannot find the host.
 
-For automatic capture, open extension **0.2.0**, choose **Enable automatic capture** and approve its existing download/site permissions if needed. Reload an already loaded extension after updating its files.
+For videos, enable **Video detection** in the extension, reload the video page and start playback. Click **Download video with IDMXL**, choose quality/audio, then **Choose location & download**. IDMXL opens and starts its queue after you confirm the location. Use **Videos in this tab** in the extension when the overlay is unavailable. See [supported formats, limitations and tests](docs/VIDEO-GRABBER.md).
+
+For automatic capture, open extension **0.4.0**, choose **Enable automatic capture** and approve its existing download/site permissions if needed. Reload an already loaded extension after updating its files.
 
 Files over **1,000,000 bytes** use a two-phase native handoff. IDMXL asks for the destination; Cancel or closing that chooser cancels the download. After preparation succeeds, Chrome's transfer is canceled and its history entry is removed before the IDMXL worker starts. The desktop opens automatically. There is no extra “Download captured” receipt window. App and extension controls operate the independent native transfer.
 

@@ -31,6 +31,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     counters = collections.Counter()
     guard = threading.Lock()
 
+    @classmethod
+    def first_block_requests(cls, path):
+        """Body requests that cover the first recovery block, whatever their length."""
+        return sum(n for (p, r), n in cls.counters.items() if p == path and r.startswith("bytes=0-") and r != "bytes=0-0")
+
     def log_message(self, *_):
         pass
 
@@ -227,7 +232,7 @@ class TransferTests(unittest.TestCase):
         for action in ["pause","cancel"]:
             with self.subTest(action=action):
                 job=self.add(name=f"queued-{action}.bin")
-                env=dict(os.environ,IDMXL_TEST_STORAGE_QUEUE_BYTES="131072",IDMXL_TEST_STORAGE_DELAY_MS="10")
+                env=dict(os.environ,IDMXL_TEST_STORAGE_QUEUE_BYTES="131072",IDMXL_TEST_STORAGE_DELAY_MS="80")
                 process=subprocess.Popen([os.environ["IDMXL_FAULT_EXE"],"--state-dir",str(self.state),"run",job["id"],"--request-mib","2"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf-8",env=env)
                 self.processes.append(process)
                 self.wait_checkpoint(job,process)
@@ -347,10 +352,10 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0, stderr)
         self.assertEqual(json.loads(stdout)["state"], "paused")
         with Fixture.guard:
-            first_block_before = Fixture.counters[("/slow", "bytes=0-1048575")]
+            first_block_before = Fixture.first_block_requests("/slow")
         self.assert_completed(job, "ranged")
         with Fixture.guard:
-            self.assertEqual(Fixture.counters[("/slow", "bytes=0-1048575")], first_block_before)
+            self.assertEqual(Fixture.first_block_requests("/slow"), first_block_before)
 
     def test_process_kill_recovers_from_checkpoint(self):
         job = self.add("/slow")
@@ -391,15 +396,15 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(Path(job["destination"]).exists())
         self.assertTrue(list(self.directory.glob(".idmxl-*.part")))
 
-    def test_one_engine_instance_per_state_directory(self):
+    def test_one_owner_per_job_while_other_jobs_stay_available(self):
         first = self.add("/slow")
         second = self.add(name="second.bin")
         process = self.start(first, "--connections", "1")
         self.wait_checkpoint(first, process)
-        result = self.command("run", second["id"], success=False)
+        result = self.command("run", first["id"], success=False)
         self.assertIn("engine_busy", result.stderr)
-        self.command("pause", first["id"])
-        process.communicate(timeout=10)
+        self.assert_completed(second, "ranged")
+        self.assertEqual(json.loads(process.communicate(timeout=20)[0])["state"], "completed")
 
     def test_cancel_keeps_user_files_and_blocks_resume(self):
         job = self.add("/slow")
@@ -462,6 +467,7 @@ class TransferTests(unittest.TestCase):
         db=sqlite3.connect(self.state / "jobs.db")
         db.executescript("CREATE TABLE audit(id TEXT); CREATE TRIGGER starts AFTER UPDATE OF state ON jobs WHEN new.state='downloading' AND old.state!='downloading' BEGIN INSERT INTO audit VALUES(new.id); END;")
         db.close()
+        self.command("queue-parallel","1")
         self.command("queue-run")
         self.assertEqual(self.command("show",high["id"])["state"],"completed")
         self.assertEqual(self.command("show",low["id"])["state"],"completed")
@@ -586,6 +592,16 @@ class TransferTests(unittest.TestCase):
         request={"version":1,"kind":"enqueue","request_id":str(uuid.uuid4()),"url":self.base,"filename":"x","headers":{"Cookie":"bad"}}
         reply=self.replies(self.host(self.frame(request)).stdout)[0]
         self.assertFalse(reply["accepted"])
+
+    def test_video_protocol_inspection_and_validation_preserve_network_boundary(self):
+        request={"version":8,"kind":"media_inspect","request_id":str(uuid.uuid4()),"url":"https://example.org/video.mp4","source_kind":"direct"}
+        reply=self.replies(self.host(self.frame(request)).stdout)[0]
+        self.assertTrue(reply['accepted'],reply);self.assertEqual(reply['version'],8);self.assertEqual(reply['request_id'],request['request_id'])
+        self.assertEqual(reply['inspection']['kind'],'direct')
+        for extra,error in [({'url':self.base+'/manifest','source_kind':'hls'},'private_network_blocked'),({'source_kind':'executable'},'invalid_media_kind'),({'version':3},'invalid_message')]:
+            bad=dict(request,**extra);reply=self.replies(self.host(self.frame(bad)).stdout)[0]
+            self.assertFalse(reply['accepted']);self.assertEqual(reply['error'],error)
+        self.assertEqual(self.command('list'),[])
 
     def test_capture_query_urls_still_cannot_reach_private_networks(self):
         for scheme in ("http", "https"):
@@ -896,7 +912,8 @@ class TransferTests(unittest.TestCase):
         db=sqlite3.connect(self.state / "jobs.db")
         db.executescript("CREATE TABLE audit(id TEXT); CREATE TRIGGER starts AFTER UPDATE OF state ON jobs WHEN new.state='downloading' AND old.state!='downloading' BEGIN INSERT INTO audit VALUES(new.id); END;")
         db.close()
-        with Fixture.guard:before=Fixture.counters[("/slow","bytes=0-1048575")]
+        with Fixture.guard:before=Fixture.first_block_requests("/slow")
+        self.command("queue-parallel","1")
         result=subprocess.run([os.environ["IDMXL_FAULT_EXE"],"--state-dir",str(self.state),"queue-run"],env=dict(os.environ,IDMXL_TEST_QUANTUM_MS="500"),capture_output=True,text=True,timeout=35)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(self.command("show",first["id"])["state"],"completed")
@@ -904,7 +921,7 @@ class TransferTests(unittest.TestCase):
         db=sqlite3.connect(self.state / "jobs.db")
         order=[r[0] for r in db.execute("SELECT id FROM audit")];db.close()
         self.assertEqual(order[:3],[first["id"],second["id"],first["id"]])
-        with Fixture.guard:self.assertEqual(Fixture.counters[("/slow","bytes=0-1048575")]-before,1)
+        with Fixture.guard:self.assertEqual(Fixture.first_block_requests("/slow")-before,1)
 
     @unittest.skipUnless(os.environ.get("IDMXL_FAULT_EXE"),"Use the test-only short scheduling quantum")
     def test_single_queue_download_keeps_its_connections_past_quantum(self):
@@ -931,11 +948,11 @@ class TransferTests(unittest.TestCase):
                                         env=dict(os.environ, IDMXL_FAULT="after_retry_record"), capture_output=True, timeout=15)
                 self.assertEqual(result.returncode, 86, result.stderr)
             with Fixture.guard:
-                before = Fixture.counters[("/retry-crash", "bytes=0-1048575")]
+                before = Fixture.first_block_requests("/retry-crash")
             result = self.command("run", job["id"], "--connections", "1", "--retries", "2", success=False)
             self.assertIn("retry_exhausted", result.stderr)
             with Fixture.guard:
-                self.assertEqual(Fixture.counters[("/retry-crash", "bytes=0-1048575")], before)
+                self.assertEqual(Fixture.first_block_requests("/retry-crash"), before)
             current = self.command("show", job["id"])
             self.assertEqual(current["failed_requests"], "3")
             self.server.retry_healthy = True
@@ -964,10 +981,10 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(refreshed["generation"], paused["generation"])
         self.assertNotIn("token", json.dumps(refreshed))
         with Fixture.guard:
-            before = Fixture.counters[("/slow", "bytes=0-1048575")]
+            before = Fixture.first_block_requests("/slow")
         self.assert_completed(job, "ranged")
         with Fixture.guard:
-            self.assertEqual(Fixture.counters[("/slow", "bytes=0-1048575")], before)
+            self.assertEqual(Fixture.first_block_requests("/slow"), before)
 
     def test_refresh_without_expected_digest_cannot_reuse_bytes(self):
         job = self.add("/slow?token=old", digest=None)

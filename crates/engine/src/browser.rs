@@ -520,13 +520,7 @@ impl Store {
     }
 
     pub fn desktop_jobs(&self) -> Result<Vec<JobView>> {
-        let mut jobs = Vec::new();
-        for job in self.list()? {
-            let phase: Option<String> = self.db.query_row("SELECT c.phase FROM capture_handoffs c JOIN handoffs h USING(request_id) WHERE h.job_id=?1", [&job.id], |r|r.get(0)).optional()?;
-            if phase.is_none_or(|phase| phase == "committed") {
-                jobs.push(job);
-            }
-        }
+        let mut jobs = self.views(true)?;
         jobs.extend(self.browser_views()?);
         jobs.sort_by_key(|job| std::cmp::Reverse(job.created_ms));
         jobs.truncate(1000);

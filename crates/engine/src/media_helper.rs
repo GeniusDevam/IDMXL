@@ -49,10 +49,10 @@ pub fn paths() -> Result<(PathBuf, PathBuf)> {
 }
 
 #[cfg(windows)]
-struct ProcessGroup(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct ProcessGroup(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 impl ProcessGroup {
-    fn new(child: &std::process::Child) -> Result<Self> {
+    pub(crate) fn new(child: &std::process::Child, max_processes: u32) -> Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::*;
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -64,7 +64,7 @@ impl ProcessGroup {
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        limits.BasicLimitInformation.ActiveProcessLimit = max_processes;
         limits.ProcessMemoryLimit = 512 * 1024 * 1024;
         if unsafe {
             SetInformationJobObject(
@@ -119,7 +119,7 @@ fn run(
     }
     let mut child = command.spawn().context("media_helper_failed")?;
     #[cfg(windows)]
-    let _group = match ProcessGroup::new(&child) {
+    let _group = match ProcessGroup::new(&child, 1) {
         Ok(group) => group,
         Err(error) => {
             let _ = child.kill();
@@ -207,6 +207,26 @@ fn seconds(metadata: &Value) -> Option<f64> {
         .ok()
         .filter(|n| n.is_finite() && *n > 0.0)
 }
+/// Lengths this file may have. Raw AAC has no stored length and ffprobe guesses one
+/// from the bitrate, which is wrong for variable-rate audio. Its frames are exact:
+/// 1,024 samples each, or 2,048 at the doubled rate of high-efficiency AAC.
+fn lengths(metadata: &Value) -> Vec<f64> {
+    let mut lengths: Vec<f64> = seconds(metadata).into_iter().collect();
+    if metadata["format"]["format_name"] == "aac"
+        && let Some(audio) = stream(metadata, "audio")
+    {
+        let number = |field: &str| audio.get(field)?.as_str()?.parse::<f64>().ok();
+        if let (Some(frames), Some(rate)) = (number("nb_read_packets"), number("sample_rate"))
+            && rate > 0.
+        {
+            lengths.extend([frames * 1024. / rate, frames * 2048. / rate]);
+        }
+    }
+    lengths
+}
+fn close(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() <= 1.0f64.max(expected * 0.01)
+}
 pub fn validate_source(
     metadata: &Value,
     role: &str,
@@ -245,8 +265,9 @@ pub fn validate_source(
         bail!("media_verification_failed");
     }
     if let Some(expected) = duration
-        && seconds(metadata)
-            .is_none_or(|actual| (actual - expected).abs() > 1.0f64.max(expected * 0.01))
+        && !lengths(metadata)
+            .into_iter()
+            .any(|actual| close(actual, expected))
     {
         bail!("media_verification_failed");
     }
@@ -419,10 +440,14 @@ pub fn validate_output(
     {
         bail!("media_verification_failed");
     }
-    let longest = inputs.iter().filter_map(seconds).fold(0.0f64, f64::max);
-    if longest > 0.0
-        && seconds(output).is_none_or(|n| (n - longest).abs() > 1.0f64.max(longest * 0.01))
-    {
+    let actual = seconds(output).unwrap_or_default();
+    let nearest = |input: &Value| {
+        lengths(input)
+            .into_iter()
+            .min_by(|a, b| (a - actual).abs().total_cmp(&(b - actual).abs()))
+    };
+    let longest = inputs.iter().filter_map(nearest).fold(0.0f64, f64::max);
+    if longest > 0.0 && !close(actual, longest) {
         bail!("media_verification_failed");
     }
     Ok(())
@@ -452,4 +477,38 @@ pub fn validate_file_kind(path: &Path, flavor: &str) -> Result<()> {
         bail!("unsupported_media_segment_format");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn media(format: &str, duration: &str, frames: u64) -> Value {
+        serde_json::json!({
+            "format": {"format_name": format, "duration": duration},
+            "streams": [{"codec_type": "audio", "codec_name": "aac", "channels": 2,
+                "sample_rate": "48000", "nb_read_packets": frames.to_string()}]
+        })
+    }
+    #[test]
+    fn raw_aac_length_comes_from_its_frames_not_from_a_bitrate_guess() {
+        // 67,680 frames last 1443.84 seconds. ffprobe estimated 1505.02.
+        let raw = media("aac", "1505.024177", 67_680);
+        let check =
+            |m: &Value, expected| validate_source(m, "audio", None, None, Some(expected), true);
+        check(&raw, 1443.84).unwrap();
+        check(&raw, 2.0 * 1443.84).unwrap();
+        assert!(check(&raw, 1300.0).is_err());
+        // Containers store a real length, so a different one is still a failure.
+        assert!(check(&media("mov,mp4,m4a", "1505.024177", 67_680), 1443.84).is_err());
+
+        let output = |duration| media("mov,mp4,m4a", duration, 67_680);
+        validate_output(
+            std::slice::from_ref(&raw),
+            &output("1443.84"),
+            &["audio"],
+            true,
+        )
+        .unwrap();
+        assert!(validate_output(&[raw], &output("1300.0"), &["audio"], true).is_err());
+    }
 }

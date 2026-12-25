@@ -16,7 +16,8 @@ Measured results and preview qualification are recorded in
   request overhead and exposure to request-rate limits. The final remainder can
   be shorter. Recovery blocks and memory limits do not grow with these leases.
   The scheduler shrinks leases as the remaining work decreases and never spans
-  an already verified saved extent. Smaller files retain 1 MiB requests.
+  an already verified saved extent. Smaller files divide what is left between
+  twice the connection ceiling, in whole 1 MiB blocks.
 - Receive callbacks enqueue validated bytes in a **16 MiB bounded queue**. A
   storage worker coalesces positional writes into at most **128 KiB per active
   range**, computes block hashes, and announces only completely written blocks.
@@ -56,9 +57,9 @@ Measured results and preview qualification are recorded in
   The cache holds at most eight jobs; eviction releases ownership and requires
   normal validation next time. User pause/cancel, failure and worker exit release
   it. Other platforms continue to validate saved blocks on every resume.
-- A single eligible queued download keeps running past the scheduling quantum.
-  Another eligible job can still receive its turn, and queue windows and user
-  controls still stop the current transfer promptly.
+- Queued downloads keep running past the scheduling quantum. Only a job in
+  another queue, or one with a higher priority, can take a turn when every slot
+  is in use. Queue windows and user controls still stop a transfer promptly.
 - Available request slots are refilled immediately. Idle retry waits remain
   bounded. Server rejections enter persistent automatic recovery with shared
   origin cooldowns and request pacing; see [RECOVERY.md](RECOVERY.md).
@@ -69,22 +70,51 @@ never advertised as durable before their data flush. Saved blocks are hashed
 again after process restart or loss of the exclusive validated session.
 Hardware power-loss behavior remains a separate qualification.
 
+## Which files are resumable and accelerated
+
+A file is fetched in ranges when the server answers a range probe and gives an
+identity that cannot silently change: a strong ETag, or a `Last-Modified` date
+that RFC 9110 section 8.8.2.2 allows a client to treat as strong (the response's
+own `Date` is at least a minute later). Every range repeats that identity as
+`If-Match` or `If-Unmodified-Since`, and every response is checked against it.
+
+- A large file that carries an identity but ignored the probe is asked again,
+  up to twice. Some caches answer the first range for a file they do not hold
+  yet with the whole file and later ranges correctly.
+- If ranges are honoured only for the probe, or mirrors report different dates,
+  the job starts over as one response instead of failing or mixing versions. A
+  changed ETag is still reported as a changed file.
+- Everything else uses one response and starts over if interrupted. The desktop
+  says so on the Pause button. `sequential_reason` in the metrics records why.
+
+One response is verified from disk while it arrives, like ranges, so there is no
+second pass over the file after the download.
+
 ## Connection policy
 
-Fixed/adaptive ceilings support **1–8 concurrent requests**. Existing saved
-settings retain their values; new reusable jobs still default to a ceiling of
-four. Actual TCP connection count can differ under HTTP/2 multiplexing.
+The ceiling is **1–8 connections**, and new reusable jobs use eight. A download
+opens four at once. Automatic mode then tries more and keeps them only when
+speed improves by at least 10%; failed trials are repeated less and less often.
+Each request has its own connection. HTTP/2 multiplexing is off for file data,
+because several streams in one connection share one congestion window and one
+per-connection server limit. Idle connections are reused between jobs, and the
+probe's connection carries the first range. Browser-initiated requests use a
+separate pool from jobs the user added directly.
 
-Automatic admission evaluates pairs of one-second goodput samples. Successful
-trials explore 1 → 2 → 4 → 8, bounded by the selected ceiling. A trial needs at
-least 10% improvement; unsuccessful trials return to the preceding limit with
-a cooldown. Active leases drain normally. Server throttling preserves saved
-blocks, waits for the server deadline and resumes with slower request pacing.
-Rate-capped jobs retain fixed admission and divide the cap among active slots.
+When nothing is left to assign, an idle connection takes the far half of the
+response that would finish last, if that saves at least three seconds. A silent
+connection keeps only the block it is on. Splits stop once a server has asked
+for fewer requests.
 
-HTTP/3, persistent learned origin/network profiles, cross-origin mirror
-aggregation and mid-flight speculative work stealing are not enabled by this
-change. They require separate evidence and correctness qualification.
+A 429 or 503 stops new requests, not the responses already arriving. The job
+releases its place in the queue only when nothing is left to receive.
+
+The queue runs up to three downloads together (**Downloads at once**, 1–8, or
+`queue-parallel`). Files that run together use at most four connections each. A
+server that recently rejected requests gets one download at a time. A global
+speed limit runs one download, so the ceiling stays exact.
+
+HTTP/3, learned per-server profiles and cross-origin mirrors are not enabled.
 
 ## Diagnostics and controlled experiments
 
@@ -127,6 +157,14 @@ These preferences affect body requests. The initial safe probe retains its
 established negotiation and identity checks. `--request-mib` accepts 1–32; it
 does not change recovery-block size. Diagnostic output is for native file jobs,
 not multi-component media parents.
+
+## Everyday comparison
+
+`scripts/benchmark-everyday.py` runs two engines through the queue with their own
+defaults: files with and without an ETag, many small files, an unlimited single
+response and a segmented playlist. The local server has a configured latency and
+a per-connection speed. Every output is hash-checked. Results are in
+[PERFORMANCE-RESULTS.md](PERFORMANCE-RESULTS.md).
 
 ## Reproducing the engine comparison
 

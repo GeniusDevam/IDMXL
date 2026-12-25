@@ -114,6 +114,22 @@ class MediaTests(unittest.TestCase):
         segments=''.join(f'<SegmentURL media="seg-{i}.m4s"/>' for i in range(1,self.segment_count+1))
         self.files['/audio.mpd']=f'<MPD type="static"><Period><AdaptationSet contentType="audio"><Representation id="original-aac" bandwidth="128000"><SegmentList><Initialization sourceURL="init.mp4"/>{segments}</SegmentList></Representation></AdaptationSet></Period></MPD>'.encode()
         job=self.add('/audio.mpd','m4a',True);done=self.command('run',job['id']);self.assertEqual(done['state'],'completed');self.assertEqual(self.packets(Path(done['destination']),'a'),self.aac_payloads())
+    def test_extensionless_hls_master_audio_group_and_variant_preserve_original_packets(self):
+        self.files['/master']=b'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="en",NAME="English",LANGUAGE="en",URI="rendition"\n#EXT-X-STREAM-INF:BANDWIDTH=128000,RESOLUTION=1920x1080,AUDIO="en"\nrendition\n'
+        self.files['/rendition']=b'#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:2,\naudio.aac\n#EXT-X-ENDLIST\n'
+        inspection=self.command('media-inspect',input={'url':self.base+'/master','source_kind':'hls'})
+        self.assertEqual(inspection['kind'],'hls');video=next(c for c in inspection['choices'] if c['role']=='video');audio=next(c for c in inspection['choices'] if c['role']=='audio')
+        self.assertEqual(video['height'],1080);self.assertEqual(video['group'],audio['group'])
+        # Select the real audio rendition, not the intentionally synthetic video metadata.
+        job=self.command('media-add',input={'url':self.base+'/master','source_kind':'hls','selection':audio['id'],'destination':str(self.directory/'from-master.m4a'),'container':'m4a','audio_only':True})
+        done=self.command('run',job['id']);self.assertEqual(done['state'],'completed');self.assertEqual(self.packets(Path(done['destination']),'a'),self.aac_payloads())
+    def test_extensionless_dash_and_bad_manifest_hints(self):
+        self.files['/dash-source']=b'<MPD type="static"><Period><AdaptationSet contentType="audio"><Representation id="audio"><SegmentList><Initialization sourceURL="init.mp4"/><SegmentURL media="seg-1.m4s"/></SegmentList></Representation></AdaptationSet></Period></MPD>'
+        inspection=self.command('media-inspect',input={'url':self.base+'/dash-source','source_kind':'dash'})
+        self.assertEqual(inspection['kind'],'dash')
+        self.command('media-inspect',input={'url':self.base+'/dash-source','source_kind':'javascript'},success=False)
+        self.files['/not-playlist']=b'<html>sign in</html>'
+        self.command('media-inspect',input={'url':self.base+'/not-playlist','source_kind':'hls'},success=False)
     def test_media_pause_and_process_restart_preserve_history_and_output(self):
         job=self.add('/video.mov');self.server.delay=0.005
         worker=subprocess.Popen([str(EXE),'--state-dir',str(self.state),'run',job['id']],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)

@@ -27,6 +27,10 @@ export function MediaDialog({
     [audioOnly, setAudioOnly] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  const mainTrack = inspection?.choices.find((choice) => choice.id === selection);
+  const audioTracks = inspection?.choices.filter((choice) => choice.role === "audio") || [];
+  const separateAudio = mainTrack?.role !== "audio" &&
+    (inspection?.kind !== "page" || mainTrack?.role === "video") && audioTracks.length > 0;
   useEffect(() => {
     if (visible) {
       oldFocus.current = document.activeElement as HTMLElement;
@@ -48,11 +52,11 @@ export function MediaDialog({
     try {
       const value = await invoke<Inspection>("inspect_media", { url });
       setInspection(value);
-      setSelection(
-        value.choices.find((c) => c.role !== "audio")?.id ||
-          value.choices[0]?.id ||
-          "",
-      );
+      const main = value.choices.find((c) => c.role !== "audio") || value.choices[0];
+      setSelection(main?.id || "");
+      setAudio(value.kind === "page" && main?.role === "video"
+        ? value.choices.find((c) => c.role === "audio")?.id || ""
+        : "");
     } catch (e) {
       setError(formatError(e));
     } finally {
@@ -77,7 +81,7 @@ export function MediaDialog({
         request: {
           url,
           selection,
-          audio_selection: audio || null,
+          audio_selection: separateAudio ? audio || null : null,
           audio_url: audioUrl || null,
           destination,
           container,
@@ -121,9 +125,8 @@ export function MediaDialog({
           </button>
         </div>
         <p>
-          Use a direct media file, an HLS VOD link (.m3u8), or a static DASH
-          link (.mpd). Website page links, encrypted media and live streams are
-          not supported.
+          Enter a YouTube video link, a direct media file link, or a supported
+          HLS or DASH link.
         </p>
         <label>
           Media link
@@ -151,7 +154,13 @@ export function MediaDialog({
               Video or main track
               <select
                 value={selection}
-                onChange={(e) => setSelection(e.target.value)}
+                onChange={(e) => {
+                  setSelection(e.target.value);
+                  const choice = inspection.choices.find((c) => c.id === e.target.value);
+                  if (inspection.kind === "page") {
+                    setAudio(choice?.role === "video" ? audioTracks[0]?.id || "" : "");
+                  }
+                }}
                 disabled={busy}
               >
                 {inspection.choices.map((c) => (
@@ -161,7 +170,7 @@ export function MediaDialog({
                 ))}
               </select>
             </label>
-            {inspection.choices.some((c) => c.role === "audio") && (
+            {separateAudio && (
               <label>
                 Separate audio track
                 <select
@@ -169,10 +178,8 @@ export function MediaDialog({
                   onChange={(e) => setAudio(e.target.value)}
                   disabled={busy}
                 >
-                  <option value="">Use main track audio, if present</option>
-                  {inspection.choices
-                    .filter((c) => c.role === "audio")
-                    .map((c) => (
+                  {inspection.kind !== "page" && <option value="">Use main track audio, if present</option>}
+                  {audioTracks.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.label}
                       </option>

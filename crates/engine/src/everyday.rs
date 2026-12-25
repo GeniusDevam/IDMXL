@@ -2,7 +2,6 @@
 use crate::{JobView, Store, platform, transport};
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
-use std::fs::OpenOptions;
 
 impl Store {
     pub(crate) fn setting_bool(&self, key: &str, fallback: bool) -> Result<bool> {
@@ -32,6 +31,13 @@ impl Store {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         ids.iter().map(|id| self.view(id)).collect()
+    }
+    pub fn has_pending_completions(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM completion_events WHERE delivered=0)",
+            [],
+            |r| r.get(0),
+        )?)
     }
     pub fn acknowledge_completion(&self, id: &str) -> Result<()> {
         self.db.execute(
@@ -144,13 +150,7 @@ impl Store {
     }
     /// Resume bytes only when a renewed URL names the same origin/path and strong representation.
     pub fn refresh_source(&self, id: &str, source: &str) -> Result<JobView> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.directory.join("engine.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("engine_busy")?;
+        let _lease = self.job_lease(id)?;
         let job = self.get(id)?;
         if !matches!(job.state.as_str(), "failed" | "paused" | "queued") || self.is_media(id)? {
             bail!("source_refresh_unsupported");
@@ -269,7 +269,7 @@ mod tests {
             })
             .unwrap();
         assert!(j.policy.adaptive);
-        assert_eq!(j.policy.connections, 4);
+        assert_eq!(j.policy.connections, 8);
         for _ in 0..3 {
             s.start_request(&j.id, 0, 0, 1024, 2).unwrap();
             s.failed_request(&j.id, 0, 0, 1024).unwrap();

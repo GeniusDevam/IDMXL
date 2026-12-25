@@ -583,8 +583,12 @@ class Worker:
                 self.persist(job)
         now = time.monotonic()
         if not self.closing and now - self.last_save >= 10:
+            # A checkpoint flushes the disk cache and commits durably. Finished,
+            # paused and idle torrents have nothing new to save.
             for job in self.jobs.values():
-                self.save_resume(job)
+                h = self.handles.get(job["id"])
+                if h and h.is_valid() and h.need_save_resume_data():
+                    self.save_resume(job)
             self.last_save = now
         if now - self.last_queue >= 1:
             downloads = seeds = 0

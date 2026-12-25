@@ -3,9 +3,13 @@
 use std::{
     path::PathBuf,
     process::{Command, Stdio},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use idmxl_engine::{AddJob, Engine, JobPolicy, JobView, Store};
+use idmxl_engine::{AddJob, JobPolicy, JobView, Store};
 use tauri::Manager;
 mod management;
 use management::{change_destination, download_location, manage_downloads, retry_job};
@@ -24,20 +28,100 @@ fn open() -> Result<Store, String> {
     Store::open(&directory()).map_err(|_| "history_unavailable".into())
 }
 
+/// One database handle and the last answer, shared by the window's polling and
+/// the background checks. Opening a profile is far more work than reading it.
+struct Polling {
+    store: Option<Store>,
+    version: i64,
+    computed: std::time::Instant,
+    revision: u64,
+    jobs: Vec<JobView>,
+}
+static POLLING: Mutex<Option<Polling>> = Mutex::new(None);
+/// An update needs every handle closed and kept closed.
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+fn polling<T>(read: impl FnOnce(&mut Polling) -> Result<T, String>) -> Result<T, String> {
+    if UPDATING.load(Ordering::SeqCst) {
+        return Err("update_in_progress".into());
+    }
+    let mut shared = POLLING.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = shared.get_or_insert_with(|| Polling {
+        store: None,
+        version: -1,
+        computed: std::time::Instant::now(),
+        revision: 0,
+        jobs: Vec::new(),
+    });
+    if state.store.is_none() {
+        state.store = Some(open()?);
+        state.version = -1;
+    }
+    let result = read(state);
+    if result.is_err() {
+        // Start clean next time instead of repeating a broken handle's error.
+        state.store = None;
+    }
+    result
+}
+
+fn stop_polling() {
+    UPDATING.store(true, Ordering::SeqCst);
+    if let Some(state) = &mut *POLLING.lock().unwrap_or_else(PoisonError::into_inner) {
+        state.store = None;
+    }
+}
+
+/// Everything the window redraws from. The list is omitted when nothing changed
+/// since the revision it already has.
 #[tauri::command]
-async fn list_jobs() -> Result<Vec<JobView>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let engine = Engine::new(open()?);
-        engine
-            .reconcile()
-            .map_err(|_| "history_unavailable".to_owned())?;
-        engine
-            .store
-            .desktop_jobs()
-            .map_err(|_| "history_unavailable".into())
+async fn downloads_snapshot(known: Option<u64>) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        polling(|state| {
+            let store = state.store.as_ref().ok_or("history_unavailable")?;
+            let failed = |_| "history_unavailable".to_owned();
+            store.recover_active().map_err(failed)?;
+            let version = store.data_version().map_err(failed)?;
+            // Some answers depend on the clock or on files, not on the database.
+            if version != state.version
+                || state.computed.elapsed() >= std::time::Duration::from_secs(5)
+            {
+                let jobs = store.desktop_jobs().map_err(failed)?;
+                let changed = state.revision == 0
+                    || serde_json::to_string(&jobs).ok() != serde_json::to_string(&state.jobs).ok();
+                if changed {
+                    state.jobs = jobs;
+                    state.revision += 1;
+                }
+                state.version = version;
+                state.computed = std::time::Instant::now();
+            }
+            let jobs = (known != Some(state.revision)).then_some(&state.jobs);
+            Ok(serde_json::json!({
+                "revision":state.revision,
+                "jobs":jobs,
+                "running":queue_active(store)?,
+                "speed_limit":store.global_speed_limit().map_err(failed)?.to_string(),
+                "active_downloads":store.active_downloads().map_err(failed)?,
+            }))
+        })
     })
     .await
     .map_err(|_| "operation_failed".to_owned())?
+}
+
+fn queue_active(store: &Store) -> Result<bool, String> {
+    if !store.queue_running().map_err(|_| "operation_failed")? {
+        return Ok(false);
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(store.directory.join("scheduler.lock"))
+        .map_err(|_| "operation_failed")?;
+    Ok(fs2::FileExt::try_lock_exclusive(&lock).is_err())
 }
 
 #[tauri::command]
@@ -217,9 +301,18 @@ async fn save_queue_window(
 }
 
 #[tauri::command]
-async fn queue_control(running: bool, speed_limit: Option<String>) -> Result<(), String> {
+async fn queue_control(
+    running: bool,
+    speed_limit: Option<String>,
+    active_downloads: Option<usize>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let store = open()?;
+        if let Some(count) = active_downloads {
+            store
+                .set_active_downloads(count)
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(limit) = speed_limit {
             store
                 .set_global_speed_limit(limit.parse().map_err(|_| "invalid_speed_limit")?)
@@ -238,18 +331,6 @@ async fn queue_control(running: bool, speed_limit: Option<String>) -> Result<(),
     })
     .await
     .map_err(|_| "operation_failed".to_owned())?
-}
-
-#[tauri::command]
-async fn queue_status() -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let store = open()?;
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-            .open(directory().join("scheduler.lock")).map_err(|_|"operation_failed")?;
-        let active = fs2::FileExt::try_lock_exclusive(&lock).is_err();
-        Ok(serde_json::json!({"running":active && store.queue_running().map_err(|_|"operation_failed")?,
-            "speed_limit":store.global_speed_limit().map_err(|_|"operation_failed")?.to_string()}))
-    }).await.map_err(|_|"operation_failed".to_owned())?
 }
 
 #[tauri::command]
@@ -316,6 +397,15 @@ async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), St
         }
         let installer =
             idmxl_engine::updates::download(&profile, &version).map_err(|e| e.to_string())?;
+        // Reopen for business unless the installer really takes over below.
+        struct Resume;
+        impl Drop for Resume {
+            fn drop(&mut self) {
+                UPDATING.store(false, Ordering::SeqCst);
+            }
+        }
+        stop_polling();
+        let resume = Resume;
         let installed = std::env::current_exe()
             .map_err(|_| "operation_failed")?
             .parent()
@@ -351,8 +441,17 @@ async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), St
         let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("operation_failed")?)
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");
         let mut command = Command::new(system);
+        // Windows clients refuse all scripts by default. This applies to the one
+        // process that runs our own bundled script, not to the computer.
         command
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
             .arg(script)
             .arg("-Installer")
             .arg(installer)
@@ -375,6 +474,7 @@ async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), St
             command.creation_flags(0x08000000);
         }
         command.spawn().map_err(|_| "update_launch_failed")?;
+        std::mem::forget(resume);
         app.exit(0);
         Ok(())
     })
@@ -385,9 +485,10 @@ async fn install_update(app: tauri::AppHandle, version: String) -> Result<(), St
 #[tauri::command]
 async fn inspect_media(url: String) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        idmxl_engine::manifests::discover(&url, false)
-            .and_then(|d| Ok(serde_json::to_value(d.view())?))
-            .map_err(|e| e.to_string())
+        let inspection = open()?
+            .inspect_media(&url, false, None)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(inspection).map_err(|e| e.to_string())
     })
     .await
     .map_err(|_| "operation_failed".to_owned())?
@@ -467,13 +568,25 @@ fn watch_application_events(app: tauri::AppHandle) {
             .ok()
             .flatten();
         loop {
-            if let Ok(store) = open() {
-                if let Ok(request) = store.interface_show_request()
-                    && request != shown
-                {
-                    shown = request;
-                    show_main(&app);
-                }
+            // Read first: an idle second costs three small queries on an open handle.
+            let state = polling(|state| {
+                let store = state.store.as_ref().ok_or("history_unavailable")?;
+                let failed = |_| "history_unavailable".to_owned();
+                Ok((
+                    store.interface_show_request().map_err(failed)?,
+                    store.queue_running().map_err(failed)? && !queue_active(store)?,
+                    store.has_pending_completions().map_err(failed)?,
+                ))
+            });
+            let Ok((request, restart_queue, completions)) = state else {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            };
+            if request != shown {
+                shown = request;
+                show_main(&app);
+            }
+            if restart_queue && let Ok(store) = open() {
                 // Recover a worker that exited while a newer capture was enabling
                 // the queue. This does not change the saved pause/run preference.
                 if store.queue_running().unwrap_or(false)
@@ -482,7 +595,8 @@ fn watch_application_events(app: tauri::AppHandle) {
                     let _ = idmxl_engine::application::ensure_queue_worker(&store, &executable);
                 }
             }
-            if let Ok(store) = open()
+            if completions
+                && let Ok(store) = open()
                 && let Ok(jobs) = store.pending_completions()
             {
                 let notify = store.completion_notifications().unwrap_or(false);
@@ -576,14 +690,13 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            list_jobs,
+            downloads_snapshot,
             torrent_request,
             add_job,
             start_job,
             control_job,
             set_policy,
             queue_control,
-            queue_status,
             reveal_job,
             capabilities,
             workflow_settings,

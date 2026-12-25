@@ -2,7 +2,7 @@
 
 Choose **Download media** in IDMXL, enter a direct file or a finished `.m3u8` / `.mpd` manifest, and select **Find original tracks**. Choose the exact video/rendition and matching audio language, then a compatible output container and destination. Add it to the ordinary queue or start it from history. Audio-only output is available; this extracts the selected audio without conversion. Separate direct video and audio URLs are supported.
 
-The browser popup also offers **Video and audio in this tab**. This inspects media elements only after a click. It can transfer public HTTP(S) sources, not blob players or browser-bound sessions. It does not implement universal video-site discovery or bypass protection.
+The browser **Video grabber** automatically observes media elements and media response types after optional site permissions are granted. A **Download video with IDMXL** button opens a persistent quality/audio picker. The popup’s **Videos in this tab** provides an alternative entry point. Supported manifests behind blob players can be discovered from their HTTP responses; blob URLs themselves are not downloaded. Stream URLs without filename extensions use the observed MIME type to select the existing strict parser. This is generic discovery, not a universal site extractor. Browser-session-only sources remain unsupported. See [VIDEO-GRABBER.md](VIDEO-GRABBER.md).
 
 ## Qualified implementation boundary
 

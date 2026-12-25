@@ -120,6 +120,8 @@ enum Command {
     },
     /// Stop queue admission and pause its current transfer.
     QueuePause,
+    /// Set how many downloads the queue may run together, from 1 to 8.
+    QueueParallel { downloads: usize },
     /// Set the global queue bandwidth ceiling in bytes per second; zero means unlimited.
     QueueLimit { bytes_per_second: u64 },
 }
@@ -257,9 +259,14 @@ fn run() -> Result<()> {
             #[serde(deny_unknown_fields)]
             struct Source {
                 url: String,
+                source_kind: Option<String>,
             }
             let input: Source = read_json(65536)?;
-            serde_json::to_value(idmxl_engine::manifests::discover(&input.url, false)?.view())?
+            serde_json::to_value(store.inspect_media(
+                &input.url,
+                false,
+                input.source_kind.as_deref(),
+            )?)?
         }
         Command::MediaAdd => serde_json::to_value(store.add_media(read_json(65536)?, false)?)?,
         Command::MediaDetails { id } => serde_json::to_value(store.media_details(&id)?)?,
@@ -301,6 +308,10 @@ fn run() -> Result<()> {
         Command::QueuePause => {
             store.set_queue_running(false)?;
             serde_json::json!({"status":"queue_paused"})
+        }
+        Command::QueueParallel { downloads } => {
+            store.set_active_downloads(downloads)?;
+            serde_json::json!({"active_downloads":store.active_downloads()?})
         }
         Command::QueueLimit { bytes_per_second } => {
             store.set_global_speed_limit(bytes_per_second)?;

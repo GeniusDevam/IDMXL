@@ -13,12 +13,21 @@ pub struct RequestContext {
     pub content_type: Option<String>,
     #[serde(default)]
     pub expected_etag: Option<String>,
+    /// Largest range this source serves at full speed, when its page resolver knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<u64>,
+    /// The source refuses requests before this moment (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<i64>,
 }
 
 impl RequestContext {
     pub fn validate(&self, source: &str) -> Result<()> {
         let url = platform::checked_url(source)?;
         if self.origin != url.origin().ascii_serialization()
+            || self
+                .max_request_bytes
+                .is_some_and(|n| !(1024 * 1024..=128 * 1024 * 1024).contains(&n))
             || self.headers.len() > 12
             || serde_json::to_vec(self)?.len() > 64 * 1024
             || self
@@ -73,6 +82,34 @@ impl RequestContext {
     }
 }
 
+fn probe_captured(url: &str, context: &RequestContext) -> Result<crate::transport::Probe> {
+    crate::transport::probe_context(
+        url,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        true,
+        false,
+        Some(context),
+    )
+}
+
+/// The same check a capture always makes, begun while the user is still choosing
+/// a location. The engine checks the file's identity again before any transfer.
+pub struct EarlyProbe(std::thread::JoinHandle<Result<crate::transport::Probe>>);
+impl EarlyProbe {
+    pub fn start(url: &str, context: &RequestContext) -> Result<Self> {
+        context.validate(url)?;
+        let (url, context) = (url.to_owned(), context.clone());
+        Ok(Self(std::thread::spawn(move || {
+            probe_captured(&url, &context)
+        })))
+    }
+    fn finish(self) -> Result<crate::transport::Probe> {
+        self.0
+            .join()
+            .map_err(|_| anyhow::anyhow!("probe_transport_failed"))?
+    }
+}
+
 impl Store {
     pub fn capture_context(&self, id: &str) -> Result<Option<RequestContext>> {
         let data: Option<Vec<u8>> = self
@@ -100,6 +137,7 @@ impl Store {
         destination: &std::path::Path,
         total: Option<u64>,
         context: &RequestContext,
+        early: Option<EarlyProbe>,
     ) -> Result<crate::capture::CaptureStatus> {
         uuid::Uuid::parse_str(request_id).context("invalid_request_id")?;
         context.validate(url)?;
@@ -114,13 +152,10 @@ impl Store {
                 return Ok(status);
             }
         }
-        let probe = crate::transport::probe_context(
-            url,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            true,
-            false,
-            Some(context),
-        )?;
+        let probe = match early {
+            Some(early) => early.finish()?,
+            None => probe_captured(url, context)?,
+        };
         if total.is_some_and(|n| probe.total.is_some_and(|actual| n != actual)) {
             bail!("capture_identity_mismatch");
         }
@@ -215,6 +250,8 @@ mod tests {
             headers: vec![("cookie".into(), "token=abc".into())],
             content_type: None,
             expected_etag: None,
+            max_request_bytes: None,
+            not_before: None,
         };
         assert!(c.validate("https://example.org/file").is_ok());
         assert!(c.validate("https://other.org/file").is_err());
@@ -231,6 +268,8 @@ mod tests {
             headers: vec![("cookie".into(), "session=secret".into())],
             content_type: None,
             expected_etag: None,
+            max_request_bytes: None,
+            not_before: None,
         };
         let mut headers = List::new();
         c.append("https://other.org/file", &mut headers).unwrap();
@@ -260,6 +299,9 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 };
+                // Windows can inherit the listener's nonblocking mode. The fixture
+                // reads a complete request with a timeout, not readiness polling.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                     .unwrap();
@@ -302,6 +344,8 @@ mod tests {
             headers: vec![("cookie".into(), "session=secret-context-value".into())],
             content_type: Some("application/octet-stream".into()),
             expected_etag: None,
+            max_request_bytes: None,
+            not_before: None,
         };
         store.save_capture_context(&job.id, &context).unwrap();
         let engine = crate::Engine::new(store);

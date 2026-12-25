@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; }
+body { margin: 0 auto; width: auto; max-width: 680px; padding: 24px; }
+.brand { color: #20785c; font-weight: 750; letter-spacing: 1px; font-size: 13px; }
+h1 { margin-top: 4px; font-size: 27px; }
+header p, .note { color: #53645b; }
+#media-status { background: white; padding: 14px; border: 1px solid #d3ded7; border-radius: 8px; overflow-wrap: anywhere; }
+fieldset { border: 0; margin: 8px 0; padding: 0; min-width: 0; }
+input[type=text] { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #9caf9f; border-radius: 5px; font: inherit; }
+.columns { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
+.secondary { color: #16382b; background: #dfe9e2; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #d2940a; outline-offset: 2px; }
+.note { font-size: 12px; }
+@media (prefers-color-scheme: dark) { body { background: #12271f; color: #edf5ef; } #media-status {background: #1e392d; border-color: #456052;} header p,.note,small {color: #b2c9ba;} .brand {color:#80d4af;} select,input[type=text] {background:#1e392d;color:#edf5ef;} }

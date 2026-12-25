@@ -10,15 +10,26 @@ pub struct Piece {
     pub url: String,
     pub range: Option<(u64, u64)>,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SourceHints {
+    pub headers: Vec<(String, String)>,
+    pub max_request_bytes: Option<u64>,
+    /// The address is refused before this moment (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<i64>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub role: String,
     pub pieces: Vec<Piece>,
+    /// How the site expects this track to be requested, when a resolver knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<SourceHints>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub duration: Option<f64>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Choice {
     pub id: String,
     pub label: String,
@@ -34,12 +45,16 @@ pub struct ChoiceView {
     pub id: String,
     pub label: String,
     pub role: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub group: Option<String>,
 }
 #[derive(Serialize)]
 pub struct Inspection {
     pub kind: String,
     pub choices: Vec<ChoiceView>,
 }
+#[derive(Serialize, Deserialize)]
 pub struct Discovery {
     pub kind: String,
     pub choices: Vec<Choice>,
@@ -60,6 +75,9 @@ impl Discovery {
                         .take(200)
                         .collect(),
                     role: c.role.clone(),
+                    width: c.width,
+                    height: c.height,
+                    group: c.group.clone(),
                 })
                 .collect(),
         }
@@ -100,12 +118,26 @@ fn choice(
     }
 }
 pub fn discover(url: &str, public: bool) -> Result<Discovery> {
+    discover_as(url, public, None)
+}
+
+/// Browser response MIME types can identify manifests without a filename suffix.
+/// The hint chooses a parser, never weakens its validation or network policy.
+pub fn discover_as(url: &str, public: bool, kind: Option<&str>) -> Result<Discovery> {
     let source = platform::checked_url(url)?;
     let path = source.path().to_ascii_lowercase();
-    if path.ends_with(".m3u8") || path.ends_with(".mpd") {
+    if kind == Some("page") || kind.is_none() && crate::media_pages::youtube_page(&source).is_some()
+    {
+        return crate::media_pages::discover(source);
+    }
+    if kind.is_some_and(|k| !["hls", "dash", "direct"].contains(&k)) {
+        bail!("invalid_media_kind");
+    }
+    let hls_source = path.ends_with(".m3u8") || kind == Some("hls");
+    if hls_source || path.ends_with(".mpd") || kind == Some("dash") {
         let (resolved, bytes) = small_http::fetch(source.as_str(), 2 * 1024 * 1024, public)?;
         let text = std::str::from_utf8(&bytes).context("invalid_media_manifest")?;
-        if path.ends_with(".m3u8") {
+        if hls_source {
             hls(&resolved, text)
         } else {
             dash(&resolved, text)
@@ -319,6 +351,7 @@ pub fn hls(base: &str, text: &str) -> Result<Discovery> {
         bail!("invalid_media_manifest");
     }
     let track = Track {
+        hints: None,
         role: "muxed".into(),
         pieces,
         width: None,
@@ -643,6 +676,7 @@ pub fn dash(source: &str, text: &str) -> Result<Discovery> {
                     .unwrap_or("original codecs")
             );
             let track = Track {
+                hints: None,
                 role: role.into(),
                 pieces,
                 width,

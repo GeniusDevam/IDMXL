@@ -287,8 +287,17 @@ pub fn verify_authenticode(path: &Path, thumbprint: &str) -> Result<()> {
         PathBuf::from(std::env::var_os("SystemRoot").context("signature_verification_failed")?)
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");
     let mut command = Command::new(system);
+    // Windows clients refuse all scripts by default. This applies to the one
+    // process that runs our own bundled script, not to the computer.
     command
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
         .arg(&script)
         .arg("-Installer")
         .arg(path)

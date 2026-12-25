@@ -42,7 +42,7 @@ try {
         & (Join-Path $repo '.local\torrent-build\Scripts\python.exe') -m unittest discover -s tests -p test_torrents.py -v
         if ($LASTEXITCODE -ne 0) { throw 'BitTorrent peer/recovery tests failed.' }
     }
-    node --test extensions/edge/background.test.cjs extensions/edge/capture.test.cjs extensions/edge/capture-settings.test.cjs extensions/edge/capture-manager.test.cjs extensions/edge/popup.test.cjs extensions/edge/capture-status.test.cjs extensions/edge/browser-bridge.test.cjs extensions/edge/downloads-panel.test.cjs extensions/edge/torrent-links.test.cjs
+    node --test extensions/edge/*.test.cjs
     if ($LASTEXITCODE -ne 0) { throw 'Extension behavior tests failed.' }
     if (-not (Test-Path -LiteralPath 'apps\desktop\node_modules')) {
         npm.cmd --prefix apps/desktop ci --no-audit --no-fund

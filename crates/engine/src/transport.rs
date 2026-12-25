@@ -9,13 +9,30 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use curl::easy::{Easy2, Handler, List, WriteError};
-use sha2::{Digest, Sha256};
+use curl::{
+    easy::{Easy2, Handler, List, WriteError},
+    multi::Multi,
+};
 
-use crate::{model::Extent, platform};
+use crate::{hash::Sha256, model::Extent, platform};
 
 pub(crate) const RECOVERY_BLOCK: u64 = 1024 * 1024;
 const WRITE_BATCH: usize = 128 * 1024;
+/// Fewer, larger callbacks than libcurl's 16 KiB default. One buffer per multi.
+const RECEIVE_BUFFER: usize = 256 * 1024;
+/// A strong ETag always starts with a quote, so this prefix cannot collide.
+pub(crate) const DATE_VALIDATOR: &str = "lm:";
+
+/// Server-side trouble that commonly clears without any change to the file.
+pub(crate) fn transient_status(status: u32) -> bool {
+    matches!(status, 408 | 425 | 500 | 502 | 504 | 520..=524)
+}
+
+/// Connection problems between this computer and the server. They say nothing
+/// about the file, so they never consume its durable retry budget.
+pub(crate) fn connectivity_error(error: &curl::Error) -> bool {
+    matches!(error.code(), 5 | 6 | 7 | 28 | 55 | 56)
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct Headers {
@@ -36,6 +53,25 @@ impl Headers {
             && !tag[1..tag.len() - 1].contains('"'))
         .then(|| tag.clone())
     }
+    /// Identity for conditional ranges: a strong ETag, or Last-Modified when RFC
+    /// 9110 section 8.8.2.2 lets a client treat it as strong. The origin's own
+    /// Date must be clearly later than the modification; that rejects generated
+    /// pages stamped "now". A minute is stricter than the required second.
+    pub fn validator(&self) -> Option<String> {
+        self.etag().or_else(|| {
+            let raw = self.fields.get("last-modified")?;
+            let modified = httpdate::parse_http_date(raw).ok()?;
+            let served = httpdate::parse_http_date(self.fields.get("date")?).ok()?;
+            (served.duration_since(modified).ok()? >= Duration::from_secs(60))
+                .then(|| format!("{DATE_VALIDATOR}{raw}"))
+        })
+    }
+    fn matches_validator(&self, expected: &str) -> bool {
+        match expected.strip_prefix(DATE_VALIDATOR) {
+            Some(date) => self.fields.get("last-modified").is_some_and(|v| v == date),
+            None => self.etag().as_deref() == Some(expected),
+        }
+    }
     pub fn identity_encoding(&self) -> bool {
         self.fields
             .get("content-encoding")
@@ -51,7 +87,7 @@ pub enum Mode {
         offset: u64,
         length: u64,
         total: u64,
-        etag: String,
+        validator: String,
     },
 }
 
@@ -60,7 +96,7 @@ pub struct Receiver {
     pub headers: Headers,
     pub bytes: u64,
     pub error: Option<&'static str>,
-    pub hash: Sha256,
+    pub(crate) hash: Sha256,
     pub(crate) completed: Vec<Extent>,
     pub(crate) block_bytes: u64,
     pub(crate) instrument: bool,
@@ -69,6 +105,11 @@ pub struct Receiver {
     pub(crate) storage: Option<crate::storage::Target>,
     pub(crate) disk_paused: bool,
     pub(crate) backpressure_events: u64,
+    /// Bytes still wanted from this response after another connection took over
+    /// its tail. Always a whole number of recovery blocks.
+    pub(crate) cap: Option<u64>,
+    /// Keep a small body here instead of writing it to a file.
+    pub(crate) memory: Option<Vec<u8>>,
     expected_content_type: Option<String>,
     buffer: Vec<u8>,
     file: Option<Arc<File>>,
@@ -93,6 +134,8 @@ impl Receiver {
             storage: None,
             disk_paused: false,
             backpressure_events: 0,
+            cap: None,
+            memory: None,
             expected_content_type: None,
             buffer: Vec::new(),
             file,
@@ -101,8 +144,8 @@ impl Receiver {
             header_bytes: 0,
         }
     }
-    pub fn digest(&self) -> String {
-        format!("{:x}", self.hash.clone().finalize())
+    pub fn digest(&mut self) -> String {
+        self.hash.finish()
     }
 
     fn write_buffer(&mut self, offset: u64) -> bool {
@@ -131,6 +174,9 @@ impl Receiver {
         }
         if matches!(status, 429 | 503) {
             return Err("server_throttled");
+        }
+        if transient_status(status) {
+            return Err("server_unavailable");
         }
         if !(200..300).contains(&status) {
             return Err("http_request_failed");
@@ -173,7 +219,7 @@ impl Receiver {
                 offset,
                 length,
                 total,
-                etag,
+                validator,
             } => {
                 if status != 206 {
                     return Err("range_ignored");
@@ -191,7 +237,7 @@ impl Receiver {
                 {
                     return Err("invalid_content_range");
                 }
-                if self.headers.etag().as_ref() != Some(etag) {
+                if !self.headers.matches_validator(validator) {
                     return Err("resource_changed");
                 }
                 if self.headers.length().is_some_and(|n| n != *length) {
@@ -283,6 +329,13 @@ impl Handler for Receiver {
             Mode::Sequential => (0, self.headers.length()),
             Mode::Range { offset, length, .. } => (offset, Some(length)),
         };
+        // The tail beyond the cap belongs to another request. Keep the wanted
+        // prefix and end this response; the scheduler treats it as complete.
+        let data = match self.cap {
+            Some(cap) if self.bytes >= cap => return Ok(0),
+            Some(cap) => &data[..data.len().min((cap - self.bytes) as usize)],
+            None => data,
+        };
         let Some(end) = self.bytes.checked_add(data.len() as u64) else {
             self.error = Some("body_too_large");
             return Ok(0);
@@ -360,11 +413,20 @@ impl Handler for Receiver {
                     self.completed.push(Extent {
                         offset: offset + self.bytes - size,
                         length: size,
-                        digest: format!("{:x}", self.hash.finalize_reset()),
+                        digest: self.hash.finish(),
                     });
                     self.block_bytes += size;
                 }
             }
+            return Ok(data.len());
+        }
+        if let Some(memory) = &mut self.memory {
+            if end > crate::media_segments::SEGMENT_LIMIT {
+                self.error = Some("segment_too_large");
+                return Ok(0);
+            }
+            memory.extend_from_slice(data);
+            self.bytes = end;
             return Ok(data.len());
         }
         if let Some(file) = &self.file {
@@ -426,8 +488,11 @@ pub fn handle_context(
     platform::checked_url(url)?;
     let mut headers = List::new();
     headers.append("Accept-Encoding: identity")?;
-    if let Mode::Range { etag, .. } = &mode {
-        headers.append(&format!("If-Match: {etag}"))?;
+    if let Mode::Range { validator, .. } = &mode {
+        headers.append(&match validator.strip_prefix(DATE_VALIDATOR) {
+            Some(date) => format!("If-Unmodified-Since: {date}"),
+            None => format!("If-Match: {validator}"),
+        })?;
     }
     if let Some(context) = context {
         context.append(url, &mut headers)?;
@@ -450,6 +515,8 @@ pub fn handle_context(
     easy.useragent(concat!("IDMXL/", env!("CARGO_PKG_VERSION")))?;
     easy.http_headers(headers)?;
     easy.http_content_decoding(false)?;
+    easy.buffer_size(RECEIVE_BUFFER)?;
+    easy.tcp_keepalive(true)?;
     easy.progress(true)?;
     easy.connect_timeout(Duration::from_secs(15))?;
     easy.low_speed_limit(1)?;
@@ -473,18 +540,35 @@ pub fn handle_context(
 pub struct Probe {
     pub resolved: String,
     pub total: Option<u64>,
+    /// Strong ETag, or a date validator with the `lm:` prefix.
     pub etag: Option<String>,
     pub ranged: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Throttled {
     pub url: String,
     pub delay: Option<Duration>,
+    /// Zero when the server could not be reached at all.
     pub status: u32,
     pub invalid_retry_after: bool,
+    /// The origin's shared cooldown and request pacing already include this event.
+    pub paced: bool,
 }
 impl Throttled {
+    pub(crate) fn unreachable(url: &str) -> Self {
+        Self {
+            url: url.into(),
+            delay: None,
+            status: 0,
+            invalid_retry_after: false,
+            paced: false,
+        }
+    }
+    /// Only an explicit rate limit should slow later requests to this origin.
+    pub(crate) fn rate_limited(&self) -> bool {
+        matches!(self.status, 429 | 503)
+    }
     pub(crate) fn response(url: &str, headers: &Headers) -> Self {
         let raw = headers.fields.get("retry-after");
         let delay = raw.and_then(|s| crate::engine::server_delay(s));
@@ -493,12 +577,21 @@ impl Throttled {
             delay,
             status: headers.status,
             invalid_retry_after: raw.is_some() && delay.is_none(),
+            paced: false,
+        }
+    }
+    /// The code to record when this event cannot be waited out.
+    pub(crate) fn code(&self) -> &'static str {
+        match self.status {
+            0 => "transfer_transport_failed",
+            429 | 503 => "server_throttled",
+            _ => "server_unavailable",
         }
     }
 }
 impl std::fmt::Display for Throttled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "server_throttled")
+        write!(f, "{}", self.code())
     }
 }
 impl std::error::Error for Throttled {}
@@ -516,8 +609,53 @@ pub fn probe_context(
     redirects: bool,
     context: Option<&crate::request_context::RequestContext>,
 ) -> Result<Probe> {
+    probe_with(&client()?, url, stop, public_only, redirects, context)
+}
+
+/// A connection pool for one kind of traffic. Each transfer gets its own
+/// connection, so parallel ranges are not folded into one HTTP/2 socket with a
+/// single congestion window and per-connection server limit.
+pub(crate) fn client() -> Result<Multi> {
+    let mut multi = Multi::new();
+    multi.pipelining(false, false)?;
+    multi.set_max_connects(32)?;
+    Ok(multi)
+}
+
+/// Run one request to completion on a shared pool, leaving a reusable connection.
+fn perform_on(
+    multi: &Multi,
+    easy: Easy2<Receiver>,
+) -> Result<(Easy2<Receiver>, Result<(), curl::Error>)> {
+    let handle = multi.add2(easy)?;
+    let mut result = Ok(());
+    while multi.perform()? != 0 {
+        multi.wait(&mut [], Duration::from_millis(50))?;
+    }
+    multi.messages(|message| {
+        if let Some(value) = message.result_for2(&handle) {
+            result = value;
+        }
+    });
+    Ok((multi.remove2(handle)?, result))
+}
+
+/// Probe on the pool that will carry the body, so its connection is reused.
+pub(crate) fn probe_with(
+    multi: &Multi,
+    url: &str,
+    stop: Arc<AtomicBool>,
+    public_only: bool,
+    redirects: bool,
+    context: Option<&crate::request_context::RequestContext>,
+) -> Result<Probe> {
     let mut resolved = url.to_owned();
-    for _ in 0..=5 {
+    let mut redirected = 0;
+    let mut ignored = 0;
+    loop {
+        if redirected > 5 {
+            bail!("too_many_redirects");
+        }
         let mut easy = handle_context(
             &resolved,
             Mode::Probe,
@@ -528,13 +666,13 @@ pub fn probe_context(
             context,
         )?;
         easy.timeout(Duration::from_secs(20))?;
-        let result = easy.perform();
+        let (easy, result) = perform_on(multi, easy)?;
         let receiver = easy.get_ref();
         if stop.load(Ordering::Relaxed) {
             bail!("transfer_interrupted");
         }
         if let Some(error) = receiver.error {
-            if error == "server_throttled" {
+            if matches!(error, "server_throttled" | "server_unavailable") {
                 return Err(anyhow::Error::new(Throttled::response(
                     &resolved,
                     &receiver.headers,
@@ -560,6 +698,15 @@ pub fn probe_context(
                 bail!("insecure_redirect");
             }
             resolved = next.to_string();
+            redirected += 1;
+            continue;
+        }
+        // A cache that does not hold a large file yet can answer the first range
+        // with the whole file and later ones correctly. Believing that answer would
+        // commit gigabytes to one response that cannot be resumed.
+        if status == 200 && ignored < 2 && worth_asking_again(&receiver.headers) {
+            ignored += 1;
+            std::thread::sleep(Duration::from_millis(250) * ignored);
             continue;
         }
         if status == 200 {
@@ -578,7 +725,12 @@ pub fn probe_context(
                 ranged: false,
             });
         }
-        result.map_err(|error| anyhow::anyhow!(transport_error(&error)))?;
+        if let Err(error) = result {
+            if connectivity_error(&error) || matches!(error.code(), 18 | 52) {
+                return Err(Throttled::unreachable(&resolved).into());
+            }
+            bail!("{}", transport_error(&error));
+        }
         if status != 206 || receiver.bytes != 1 {
             bail!("invalid_probe_response");
         }
@@ -591,7 +743,7 @@ pub fn probe_context(
         if total.is_some_and(|n| n > i64::MAX as u64) {
             bail!("file_too_large");
         }
-        let etag = receiver.headers.etag();
+        let etag = receiver.headers.validator();
         return Ok(Probe {
             resolved,
             total,
@@ -599,7 +751,15 @@ pub fn probe_context(
             etag,
         });
     }
-    bail!("too_many_redirects")
+}
+
+fn worth_asking_again(headers: &Headers) -> bool {
+    headers.length().is_some_and(|n| n >= 8 * RECOVERY_BLOCK)
+        && headers.validator().is_some()
+        && headers
+            .fields
+            .get("accept-ranges")
+            .is_none_or(|value| !value.eq_ignore_ascii_case("none"))
 }
 
 pub fn transport_error(error: &curl::Error) -> &'static str {
@@ -635,7 +795,7 @@ mod tests {
                 offset: 0,
                 length: 3,
                 total: 3,
-                etag: "\"a\"".into(),
+                validator: "\"a\"".into(),
             },
             Some(Arc::new(File::open(&path).unwrap())),
             Arc::new(AtomicBool::new(false)),
@@ -674,6 +834,76 @@ mod tests {
         assert_eq!(receiver.error, Some("storage_write_failed"));
         assert_eq!(std::fs::read(path).unwrap(), b"original");
     }
+    fn headers(fields: &[(&str, &str)]) -> Headers {
+        Headers {
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Headers::default()
+        }
+    }
+    #[test]
+    fn last_modified_is_an_identity_only_when_the_standard_allows_it() {
+        let old = "Mon, 02 Nov 2026 10:00:00 GMT";
+        let date = ("date", "Tue, 03 Nov 2026 10:00:00 GMT");
+        assert_eq!(
+            headers(&[("last-modified", old), date]).validator(),
+            Some(format!("lm:{old}"))
+        );
+        // A strong ETag always wins; a weak one does not hide a strong date.
+        assert_eq!(
+            headers(&[("etag", "\"a\""), ("last-modified", old), date]).validator(),
+            Some("\"a\"".into())
+        );
+        assert_eq!(
+            headers(&[("etag", "W/\"a\""), ("last-modified", old), date]).validator(),
+            Some(format!("lm:{old}"))
+        );
+        for unsafe_fields in [
+            vec![("last-modified", date.1), date],
+            vec![("last-modified", old)],
+            vec![("last-modified", "yesterday"), date],
+            vec![("etag", "W/\"a\""), date],
+            vec![date],
+        ] {
+            assert_eq!(headers(&unsafe_fields).validator(), None);
+        }
+    }
+    #[test]
+    fn a_split_response_keeps_its_prefix_and_never_writes_into_the_taken_tail() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("split.bin");
+        std::fs::write(&path, vec![9u8; 3 * RECOVERY_BLOCK as usize]).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut receiver = Receiver::new(
+            Mode::Range {
+                offset: 0,
+                length: 3 * RECOVERY_BLOCK,
+                total: 3 * RECOVERY_BLOCK,
+                validator: "\"a\"".into(),
+            },
+            Some(Arc::new(file)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        for line in [
+            b"HTTP/1.1 206 Partial Content\r\n".as_slice(),
+            b"Content-Range: bytes 0-3145727/3145728\r\n",
+            b"ETag: \"a\"\r\n",
+            b"\r\n",
+        ] {
+            assert!(receiver.header(line));
+        }
+        receiver.cap = Some(RECOVERY_BLOCK);
+        let data = vec![1u8; RECOVERY_BLOCK as usize + 5000];
+        assert_eq!(receiver.write(&data).unwrap(), RECOVERY_BLOCK as usize);
+        assert_eq!(receiver.write(&data).unwrap(), 0);
+        assert_eq!((receiver.bytes, receiver.error), (RECOVERY_BLOCK, None));
+        assert_eq!(receiver.completed.len(), 1);
+        let saved = std::fs::read(&path).unwrap();
+        assert!(saved[..RECOVERY_BLOCK as usize].iter().all(|b| *b == 1));
+        assert!(saved[RECOVERY_BLOCK as usize..].iter().all(|b| *b == 9));
+    }
     #[test]
     fn range_bounds_are_checked() {
         assert_eq!(parse_range("bytes 10-19/20"), Some((10, 19, 20)));
@@ -694,7 +924,7 @@ mod tests {
                 offset: 0,
                 length: 2,
                 total: 2,
-                etag: "\"a\"".into(),
+                validator: "\"a\"".into(),
             },
             None,
             Arc::new(AtomicBool::new(false)),
@@ -717,7 +947,7 @@ mod tests {
                 offset: 100,
                 length: 10,
                 total: 200,
-                etag: "\"a\"".into(),
+                validator: "\"a\"".into(),
             },
             None,
             Arc::new(AtomicBool::new(false)),

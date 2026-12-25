@@ -5,10 +5,14 @@ pub mod capture;
 pub mod engine;
 pub mod everyday;
 mod fault;
+mod hash;
 pub mod management;
 pub mod manifests;
 pub mod media;
 mod media_helper;
+mod media_pages;
+mod media_proxy;
+mod media_segments;
 pub mod model;
 pub mod network;
 mod performance;
@@ -39,7 +43,8 @@ pub fn capabilities() -> serde_json::Value {
         "protocols":version.protocols().collect::<Vec<_>>(),
         "credential_storage":if cfg!(windows){"Windows DPAPI"}else{"fixture build: public URLs only"},
         "extent_bytes":"1048576","maximum_connections":8,"adaptive_parallelism":true,
-        "range_requests":"adaptive 1-16 MiB leases, 1 MiB recovery blocks",
+        "range_requests":"1-128 MiB leases, 1 MiB recovery blocks, slow tails split between connections",
+        "range_validators":["strong ETag","strong Last-Modified"],"maximum_active_downloads":store::MAX_ACTIVE_DOWNLOADS,
         "checkpoint_batch_bytes":"8388608","checkpoint_interval_ms":500,
         "large_file_checkpoint_batch_bytes":"33554432","large_file_checkpoint_interval_ms":2000,
         "background_storage":true,"storage_queue_bytes":"16777216",

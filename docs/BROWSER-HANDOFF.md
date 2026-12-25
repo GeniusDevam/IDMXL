@@ -1,6 +1,6 @@
 # Edge and Chrome integration
 
-Extension **0.2.0** uses native IDMXL ownership for captured downloads. The same `extensions/edge` folder works in both browsers. Use the matching 0.2.0 app and native host. Browser-store publication remains separate from unpacked setup.
+Extension **0.4.0** uses native IDMXL ownership for captured downloads. The same `extensions/edge` folder works in both browsers. Video-page lookup requires an updated native host and the separately staged video tools described in [VIDEO-GRABBER.md](VIDEO-GRABBER.md).
 
 ## Connect the application
 
@@ -34,12 +34,12 @@ Torrent-file downloads are captured at any size and open IDMXL's file/folder rev
 
 Explicit **Queue link in IDMXL** requests enqueue a separate native transfer after confirming its location; they do not cancel an unrelated download that was already started. Automatic capture performs the ownership handoff above.
 
-**Video and audio in this tab** inspects media elements after a click. Public direct files, supported clear HLS VOD and static DASH are supported. This is not a universal video-site extractor; see [MEDIA.md](MEDIA.md).
+**Video detection** observes media elements and response MIME types. Click **Download video with IDMXL** beside a video or **Videos in this tab** in the popup, choose quality/audio and confirm the native save location. Native media jobs start the queue and open IDMXL without creating a Chrome download. Supported HLS/DASH manifests behind blob players can be discovered; the blob itself, protected streams and browser-session-only sources are not transferred. See [VIDEO-GRABBER.md](VIDEO-GRABBER.md).
 
 ## Protocol and qualification
 
-The stdio host accepts bounded 256 KiB native-endian framed UTF-8 JSON from one allowed extension origin. Versions 1-5 retain legacy explicit/capture/media, historical browser-metadata and ongoing-control protocols. Version 6 adds session-aware native prepare/status/commit/abort. Version 7 reviews torrent or magnet sources. Native public-address DNS/redirect checks remain enforced. Browser messages do not select executable paths or command lines. Torrent controls in ongoing summaries use typed torrent identifiers.
+The stdio host accepts bounded 256 KiB native-endian framed UTF-8 JSON from one allowed extension origin. Versions 1-5 retain legacy explicit/capture/media, historical browser-metadata and ongoing-control protocols. Version 6 adds session-aware native prepare/status/commit/abort. Version 7 reviews torrent or magnet sources. Version 8 adds MIME-guided media inspection/enqueue, quality dimensions/audio groups and idempotent automatic queue/interface activation. It preserves the public-network and manifest-validation boundaries. Native public-address DNS/redirect checks remain enforced. Browser messages do not select executable paths or command lines. Torrent controls in ongoing summaries use typed torrent identifiers.
 
-The popup polls ongoing native jobs and torrents. **Capture details** reports bounded readiness/outcome messages without URLs, cookies or Authorization values. The new tests and limits are in [0.2.0 qualification](CAPTURE-TORRENTS.md).
+The popup polls ongoing native jobs and torrents. **Capture details** reports bounded readiness/outcome messages without URLs, cookies or Authorization values. File/torrent tests and limits remain in [0.2.0 qualification](CAPTURE-TORRENTS.md); the added browser video workflow is qualified in [VIDEO-GRABBER.md](VIDEO-GRABBER.md).
 
 References: [downloads API](https://developer.chrome.com/docs/extensions/reference/api/downloads), [native messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging), [optional permissions](https://developer.chrome.com/docs/extensions/reference/api/permissions).

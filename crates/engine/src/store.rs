@@ -18,9 +18,32 @@ pub struct Store {
     // always use the independent FULL connection above.
     progress_db: Connection,
     pub directory: PathBuf,
+    files: std::cell::RefCell<SeenFiles>,
     _maintenance: std::fs::File,
 }
+/// Whether finished files are still there. A long history on a sleeping or
+/// disconnected drive must not be checked again for every progress update.
+#[derive(Default)]
+struct SeenFiles(std::collections::HashMap<String, (std::time::Instant, bool)>);
+impl SeenFiles {
+    fn exists(&mut self, path: &str) -> bool {
+        if let Some((checked, found)) = self.0.get(path)
+            && checked.elapsed() < std::time::Duration::from_secs(5)
+        {
+            return *found;
+        }
+        let found = Path::new(path).is_file();
+        if self.0.len() >= 2000 {
+            self.0.clear();
+        }
+        self.0
+            .insert(path.to_owned(), (std::time::Instant::now(), found));
+        found
+    }
+}
 pub const SCHEMA_VERSION: u32 = 8;
+pub const DEFAULT_ACTIVE_DOWNLOADS: usize = 3;
+pub const MAX_ACTIVE_DOWNLOADS: usize = 8;
 
 impl Store {
     /// Acquire writer ownership before reading a value that this transaction
@@ -180,6 +203,11 @@ impl Store {
             }
             db.execute_batch(include_str!("../migrations/008_request_context.sql"))?;
         }
+        // Additive and readable by every schema 8 build.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS media_components_parent ON media_components(parent_id);
+             CREATE INDEX IF NOT EXISTS handoffs_job ON handoffs(job_id);",
+        )?;
         drop(idle_locks);
         let progress_db = Connection::open(directory.join("jobs.db"))?;
         progress_db.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -188,8 +216,42 @@ impl Store {
             db,
             progress_db,
             directory,
+            files: Default::default(),
             _maintenance: maintenance,
         })
+    }
+
+    pub(crate) fn lock_file(&self, name: &str) -> Result<std::fs::File> {
+        Ok(std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.directory.join(name))?)
+    }
+    pub(crate) fn job_lease_path(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("transfer-{id}.lock"))
+    }
+    /// Exclusive ownership of one job's file and state. Different jobs run side by
+    /// side; anything that changes a job, including its transfer, holds its lease.
+    pub(crate) fn job_lease(&self, id: &str) -> Result<std::fs::File> {
+        let lease = self.lock_file(&format!("transfer-{id}.lock"))?;
+        // A reconciling window may look at an abandoned job for a moment, and the
+        // queue releases a canceled job's retained file on its next pass.
+        for _ in 0..30 {
+            if fs2::FileExt::try_lock_exclusive(&lease).is_ok() {
+                return Ok(lease);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        bail!("engine_busy")
+    }
+    pub(crate) fn set_flag(&self, key: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO settings VALUES(?1,'true') ON CONFLICT(key) DO UPDATE SET value='true'",
+            [key],
+        )?;
+        Ok(())
     }
 
     pub fn add(&self, request: AddJob) -> Result<JobView> {
@@ -319,7 +381,9 @@ impl Store {
             params![id, queue],
         )?;
         if request.replayable {
-            transaction.execute("UPDATE policies SET connections=4 WHERE job_id=?1", [&id])?;
+            // A ceiling, not a target: transfers open four connections and keep more
+            // only while that measurably helps.
+            transaction.execute("UPDATE policies SET connections=8 WHERE job_id=?1", [&id])?;
             transaction.execute(
                 "INSERT INTO settings VALUES(?1,'true')",
                 [format!("adaptive:{id}")],
@@ -421,13 +485,116 @@ impl Store {
         Ok(view)
     }
     pub fn list(&self) -> Result<Vec<JobView>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT id FROM jobs WHERE state!='media_component' AND id NOT IN (SELECT job_id FROM media_components) ORDER BY created DESC,rowid DESC LIMIT 1000")?;
-        let ids = statement
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        ids.iter().map(|id| self.view(id)).collect()
+        self.views(false)
+    }
+
+    /// The same views as `view`, for the newest 1,000 jobs in one query. Windows
+    /// polls this while it is open, so it never decrypts a source address and
+    /// checks each finished file only every few seconds.
+    pub(crate) fn views(&self, committed_only: bool) -> Result<Vec<JobView>> {
+        let mut statement = self.db.prepare_cached(
+            r#"
+            SELECT j.id,j.created,j.display_url,j.destination,j.state,j.generation,j.total,j.durable,
+                   j.received,j.speed,j.eta,j.mode,j.replayable,j.actual_sha256,j.error,
+                   p.queue_name,p.priority,p.not_before,p.deadline,p.connections,p.retries,
+                   p.speed_limit,p.recovery_timeout_seconds,
+                   EXISTS(SELECT 1 FROM settings WHERE key='adaptive:'||j.id AND value='true'),
+                   EXISTS(SELECT 1 FROM settings WHERE key='file_deleted:'||j.id AND value='true'),
+                   EXISTS(SELECT 1 FROM settings WHERE key='retry_override:'||j.id AND value='true'),
+                   c.until_ms,r.next_ms,r.http_status,r.attempts,
+                   COALESCE(own.started,0)+COALESCE(parts.started,0),
+                   COALESCE(own.failed,0)+COALESCE(parts.failed,0)
+            FROM jobs j
+            JOIN policies p ON p.job_id=j.id
+            LEFT JOIN job_origins o ON o.job_id=j.id
+            LEFT JOIN origin_cooldowns c ON c.origin=o.origin AND c.until_ms>?1
+            LEFT JOIN recovery_jobs r ON r.job_id=j.id
+            LEFT JOIN (SELECT job_id,SUM(started) started,SUM(total_failures) failed
+                       FROM request_attempts GROUP BY job_id) own ON own.job_id=j.id
+            LEFT JOIN (SELECT m.parent_id,SUM(a.started) started,SUM(a.total_failures) failed
+                       FROM media_components m JOIN request_attempts a ON a.job_id=m.job_id
+                       GROUP BY m.parent_id) parts ON parts.parent_id=j.id
+            WHERE j.state!='media_component' AND j.id NOT IN (SELECT job_id FROM media_components)
+              AND (NOT ?2 OR j.id NOT IN (SELECT h.job_id FROM capture_handoffs k
+                   JOIN handoffs h USING(request_id) WHERE k.phase!='committed'))
+            ORDER BY j.created DESC,j.rowid DESC LIMIT 1000
+        "#,
+        )?;
+        let at = now();
+        let text = |n: u64| n.to_string();
+        let mut windows = std::collections::HashMap::<String, bool>::new();
+        let mut files = self.files.borrow_mut();
+        let mut rows = statement.query(params![at, committed_only])?;
+        let mut views = Vec::new();
+        while let Some(r) = rows.next()? {
+            let state: String = r.get(4)?;
+            let destination: String = r.get(3)?;
+            let queue: String = r.get(15)?;
+            let queue_window_open = match windows.get(&queue) {
+                Some(open) => *open,
+                None => {
+                    let open = self.queue_open(&queue)?;
+                    windows.insert(queue.clone(), open);
+                    open
+                }
+            };
+            let retry = if r.get(25)? {
+                None
+            } else {
+                let recovery = r.get::<_, Option<i64>>(27)?.filter(|n| *n > at);
+                r.get::<_, Option<i64>>(26)?
+                    .into_iter()
+                    .chain(recovery)
+                    .max()
+            };
+            let deleted: bool = r.get(24)?;
+            views.push(JobView {
+                id: r.get(0)?,
+                created_ms: r.get(1)?,
+                source: r.get(2)?,
+                name: Path::new(&destination)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                file_available: state == "completed" && !deleted && files.exists(&destination),
+                destination,
+                state,
+                generation: r.get(5)?,
+                total_bytes: r.get::<_, Option<u64>>(6)?.map(text),
+                durable_bytes: text(r.get(7)?),
+                received_bytes: text(r.get::<_, u64>(8)?.max(r.get(7)?)),
+                speed_bytes_per_second: text(r.get(9)?),
+                eta_seconds: r.get::<_, Option<u64>>(10)?.map(text),
+                mode: r.get(11)?,
+                replayable: r.get(12)?,
+                sha256: r.get(13)?,
+                error: r.get(14)?,
+                policy: JobPolicy {
+                    queue_name: queue,
+                    priority: r.get(16)?,
+                    not_before: r.get(17)?,
+                    deadline: r.get(18)?,
+                    connections: r.get(19)?,
+                    retries: r.get(20)?,
+                    speed_limit: r.get(21)?,
+                    recovery_timeout_seconds: r.get(22)?,
+                    adaptive: r.get(23)?,
+                },
+                retry_not_before: retry.map(|n| n.to_string()),
+                queue_window_open,
+                last_http_status: r.get(28)?,
+                recovery_attempts: r.get::<_, Option<u32>>(29)?.unwrap_or(0),
+                transfer_requests: text(r.get(30)?),
+                failed_requests: text(r.get(31)?),
+            });
+        }
+        Ok(views)
+    }
+
+    /// Changes whenever another connection commits, without reading any table.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
     pub fn request(&self, id: &str, action: &str) -> Result<JobView> {
         self.capture_runnable(id)?;
@@ -591,8 +758,22 @@ impl Store {
         transaction.commit()?;
         Ok(())
     }
-    pub(crate) fn recover_active(&self) -> Result<()> {
-        self.db.execute("UPDATE jobs SET state=CASE WHEN requested='canceled' THEN 'canceled' ELSE 'paused' END,error='interrupted',received=durable,speed=0,eta=NULL WHERE state IN ('downloading','pausing','verifying')",[])?;
+    /// Return jobs whose transfer process is gone to a state the user can resume.
+    pub fn recover_active(&self) -> Result<()> {
+        const ACTIVE: &str = "state IN ('downloading','pausing','verifying')";
+        let mut query = self
+            .db
+            .prepare_cached(&format!("SELECT id FROM jobs WHERE {ACTIVE}"))?;
+        let ids = query
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            // A running transfer holds its lease before it enters these states.
+            let lease = self.lock_file(&format!("transfer-{id}.lock"))?;
+            if fs2::FileExt::try_lock_exclusive(&lease).is_ok() {
+                self.db.execute(&format!("UPDATE jobs SET state=CASE WHEN requested='canceled' THEN 'canceled' ELSE 'paused' END,error='interrupted',received=durable,speed=0,eta=NULL WHERE id=?1 AND {ACTIVE}"),[&id])?;
+            }
+        }
         Ok(())
     }
 
@@ -610,6 +791,12 @@ impl Store {
             "UPDATE jobs SET received=MAX(durable,?1),speed=?2,eta=?3,total=COALESCE(total,?4) WHERE id=?5",
             params![received, speed, eta, total, id],
         )?;
+        Ok(())
+    }
+
+    /// A volatile display update that need not reach the disk before the next one.
+    pub(crate) fn progress_execute(&self, sql: &str, values: impl rusqlite::Params) -> Result<()> {
+        self.progress_db.prepare_cached(sql)?.execute(values)?;
         Ok(())
     }
 
@@ -687,12 +874,57 @@ impl Store {
         )?;
         Ok(())
     }
-    pub(crate) fn next_queued(&self) -> Result<Option<String>> {
-        let mut statement = self.db.prepare(
+    /// A cheap check for the scheduler's watcher; it never decrypts the job.
+    pub(crate) fn has_new_checkpoint(&self, id: &str, baseline: u64) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT mode='ranged' AND durable>?2 FROM jobs WHERE id=?1")?
+            .query_row(params![id, baseline], |r| r.get(0))?)
+    }
+    /// Block hashes only matter for resuming. A day after a file is finished they
+    /// are thousands of dead rows per large download.
+    pub(crate) fn forget_old_recovery_data(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM extents WHERE job_id IN (SELECT id FROM jobs WHERE state='completed' AND last_started<?1)",
+            [now() - 86_400_000],
+        )?;
+        Ok(())
+    }
+    /// How many downloads the queue may run together.
+    pub fn active_downloads(&self) -> Result<usize> {
+        use rusqlite::OptionalExtension;
+        let saved: Option<String> = self
+            .db
+            .query_row(
+                "SELECT value FROM settings WHERE key='active_downloads'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(saved
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_ACTIVE_DOWNLOADS)
+            .clamp(1, MAX_ACTIVE_DOWNLOADS))
+    }
+    pub fn set_active_downloads(&self, count: usize) -> Result<()> {
+        if !(1..=MAX_ACTIVE_DOWNLOADS).contains(&count) {
+            bail!("invalid_active_downloads");
+        }
+        self.db.execute("INSERT INTO settings VALUES('active_downloads',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[count.to_string()])?;
+        Ok(())
+    }
+    /// The first eligible job the caller accepts, in queue order.
+    pub(crate) fn next_queued(
+        &self,
+        accept: impl Fn(&Candidate) -> bool,
+    ) -> Result<Option<Candidate>> {
+        let mut statement = self.db.prepare_cached(
             r#"
-            SELECT j.id,p.queue_name,j.state FROM jobs j
+            SELECT j.id,p.queue_name,j.state,p.priority,o.origin,COALESCE(s.interval_ms,0)
+            FROM jobs j
             JOIN policies p ON p.job_id=j.id JOIN job_origins o ON o.job_id=j.id
             LEFT JOIN origin_cooldowns c ON c.origin=o.origin
+            LEFT JOIN origin_pacing s ON s.origin=o.origin
             LEFT JOIN recovery_jobs r ON r.job_id=j.id
             WHERE j.state IN ('queued','waiting','publishing')
               AND j.id NOT IN (SELECT job_id FROM media_components)
@@ -707,16 +939,21 @@ impl Store {
         )?;
         let candidates = statement.query_map([now()], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                Candidate {
+                    id: r.get(0)?,
+                    queue: r.get(1)?,
+                    priority: r.get(3)?,
+                    origin: r.get(4)?,
+                    slowed: r.get::<_, i64>(5)? >= 1000,
+                },
             ))
         })?;
         for candidate in candidates {
-            let (id, queue, state) = candidate?;
+            let (state, candidate) = candidate?;
             // Publication recovery does not fetch a new body and must not wait for a window.
-            if state == "publishing" || self.queue_open(&queue)? {
-                return Ok(Some(id));
+            if accept(&candidate) && (state == "publishing" || self.queue_open(&candidate.queue)?) {
+                return Ok(Some(candidate));
             }
         }
         Ok(None)
@@ -747,6 +984,16 @@ impl Store {
         self.progress_db.execute("UPDATE origin_pacing SET interval_ms=CASE WHEN successes>=63 AND COALESCE((SELECT until_ms FROM origin_cooldowns WHERE origin=?1),0)+120000<=?2 THEN MAX(50,interval_ms-interval_ms/8) ELSE interval_ms END,successes=CASE WHEN successes>=63 AND COALESCE((SELECT until_ms FROM origin_cooldowns WHERE origin=?1),0)+120000<=?2 THEN 0 ELSE MIN(64,successes+1) END WHERE origin=?1",params![origin,now()])?;
         Ok(())
     }
+}
+
+/// One job the scheduler could start now.
+pub(crate) struct Candidate {
+    pub id: String,
+    pub queue: String,
+    pub priority: i32,
+    pub origin: String,
+    /// The origin has rejected requests recently enough to still be paced.
+    pub slowed: bool,
 }
 
 pub(crate) fn now() -> i64 {
@@ -810,6 +1057,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_polled_list_matches_every_individual_view() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(&root.path().join("state")).unwrap();
+        let mut ids = Vec::new();
+        for index in 0..6 {
+            let destination = root.path().join(format!("file {index}.bin"));
+            let job = store
+                .add(crate::AddJob {
+                    url: format!("https://host{}.example/{index}?token=secret", index % 2),
+                    destination,
+                    replayable: index % 2 == 0,
+                    expected_sha256: None,
+                })
+                .unwrap();
+            store.start_request(&job.id, 0, 0, -1, 9).unwrap();
+            ids.push(job.id);
+        }
+        // Finished with its file, finished without it, and deleted by the user.
+        for id in &ids[..3] {
+            store.db.execute("UPDATE jobs SET state='completed',total=5,durable=5,actual_sha256='aa' WHERE id=?1",[id]).unwrap();
+        }
+        std::fs::write(root.path().join("file 0.bin"), b"12345").unwrap();
+        std::fs::write(root.path().join("file 2.bin"), b"12345").unwrap();
+        store.set_flag(&format!("file_deleted:{}", ids[2])).unwrap();
+        // A shared cooldown, a personal wait, and an override that hides both.
+        let rejected = crate::transport::Throttled {
+            url: "https://host1.example/x".into(),
+            delay: None,
+            status: 429,
+            invalid_retry_after: false,
+            paced: false,
+        };
+        store
+            .schedule_recovery(&ids[3], &rejected, std::time::Duration::from_secs(60))
+            .unwrap();
+        store
+            .set_flag(&format!("retry_override:{}", ids[5]))
+            .unwrap();
+        store
+            .set_queue_window(
+                "Default",
+                Some(&crate::QueueWindow {
+                    days: 127,
+                    start_minute: 0,
+                    end_minute: 0,
+                }),
+            )
+            .unwrap();
+        // Parts are hidden, but their requests count towards the video.
+        let folder = root.path().join("parts");
+        std::fs::create_dir(&folder).unwrap();
+        let source = ("https://host0.example/part".to_owned(), None);
+        let parts = store
+            .insert_components(&ids[4], &folder, &[source], true, true)
+            .unwrap();
+        store.start_request(&parts[0], 0, 0, -1, 9).unwrap();
+
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), ids.len());
+        assert!(list[0].created_ms >= list[5].created_ms);
+        for view in &list {
+            assert_eq!(
+                serde_json::to_value(view).unwrap(),
+                serde_json::to_value(store.view(&view.id).unwrap()).unwrap()
+            );
+        }
+        let available = |id: &str| list.iter().find(|v| v.id == id).unwrap().file_available;
+        assert_eq!(
+            [&ids[0], &ids[1], &ids[2]].map(|id| available(id)),
+            [true, false, false]
+        );
+    }
     #[test]
     fn regrouping_failed_ranges_does_not_reset_retry_budgets() {
         let root = tempfile::tempdir().unwrap();

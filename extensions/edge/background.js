@@ -1,4 +1,7 @@
 import { createCaptureManager } from "./capture-manager.js";
+import { createMediaDiscovery } from "./media-discovery.js";
+const mediaDiscovery = createMediaDiscovery(chrome);
+void mediaDiscovery.start().catch(() => {});
 const captureManager = createCaptureManager(chrome);
 void captureManager.start().catch(() => {});
 const HOST = "dev.idmxl.host";

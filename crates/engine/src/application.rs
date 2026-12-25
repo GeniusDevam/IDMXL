@@ -140,11 +140,9 @@ pub fn control_download(store: &Store, executable: &Path, id: &str, action: &str
     if ["completed", "canceled"].contains(&job.state.as_str()) {
         bail!("job_not_runnable");
     }
-    if store
-        .list()?
-        .iter()
-        .any(|j| ["downloading", "pausing", "verifying", "publishing"].contains(&j.state.as_str()))
-    {
+    // Other downloads keep running; only this one must not already have an owner.
+    // An interrupted publication is finished by starting it, so it is not "busy".
+    if ["downloading", "pausing", "verifying"].contains(&job.state.as_str()) {
         bail!("engine_busy");
     }
     let mut command = Command::new(executable);
@@ -254,6 +252,47 @@ pub fn activate_capture(
         bail!("handoff_not_ready");
     }
     let key = format!("capture_activation:{request_id}");
+    activate_handoff(store, executable, &key)
+}
+
+/// Explicit media confirmation starts the queue once. A duplicate acknowledgement
+/// must not undo a subsequent user pause, just as with file capture.
+pub fn activate_media(
+    store: &Store,
+    request_id: &str,
+    executable: &Path,
+) -> Result<BrowserActivation> {
+    uuid::Uuid::parse_str(request_id).context("invalid_request_id")?;
+    let activation_lock = lock(store, "browser-activation.lock")?;
+    fs2::FileExt::lock_exclusive(&activation_lock)?;
+    let job = store
+        .handoff_job(request_id)?
+        .context("handoff_not_found")?;
+    if !store.is_media(&job.id)? {
+        bail!("handoff_not_ready");
+    }
+    let key = format!("media_activation:{request_id}");
+    let initialized: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1)",
+        [&key],
+        |r| r.get(0),
+    )?;
+    if !initialized {
+        let tx = store.write_transaction()?;
+        tx.execute(
+            "UPDATE settings SET value='true' WHERE key='queue_running'",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO settings VALUES(?1,?2)",
+            params![key, serde_json::to_string(&BrowserActivation::default())?],
+        )?;
+        tx.commit()?;
+    }
+    activate_handoff(store, executable, &key)
+}
+
+fn activate_handoff(store: &Store, executable: &Path, key: &str) -> Result<BrowserActivation> {
     let saved: Option<String> = store
         .db
         .query_row("SELECT value FROM settings WHERE key=?1", [&key], |r| {
@@ -280,6 +319,54 @@ pub fn activate_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_confirmation_starts_queue_once_and_duplicate_preserves_manual_pause() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let job = store
+            .add_handoff(
+                crate::AddJob {
+                    url: "https://example.org/video.mp4".into(),
+                    destination: root.path().join("video.mp4"),
+                    replayable: false,
+                    expected_sha256: None,
+                },
+                &id,
+            )
+            .unwrap();
+        // A committed media plan, with the scheduler already running in this fixture.
+        store
+            .db
+            .execute(
+                "INSERT INTO media_jobs VALUES(?1,?2)",
+                params![job.id, b"{}".as_slice()],
+            )
+            .unwrap();
+        let scheduler = lock(&store, "scheduler.lock").unwrap();
+        fs2::FileExt::lock_exclusive(&scheduler).unwrap();
+        let missing_executable = root.path().join("not-installed.exe");
+        assert!(!store.queue_running().unwrap());
+        assert!(
+            activate_media(&store, &id, &missing_executable)
+                .unwrap()
+                .queue_started
+        );
+        assert!(store.queue_running().unwrap());
+        store.set_queue_running(false).unwrap();
+        store.request(&job.id, "paused").unwrap();
+        activate_media(&store, &id, &missing_executable).unwrap();
+        assert!(!store.queue_running().unwrap());
+        assert_eq!(store.view(&job.id).unwrap().state, "paused");
+        assert!(
+            activate_media(
+                &store,
+                &uuid::Uuid::new_v4().to_string(),
+                &missing_executable
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn interface_lease_reuses_one_window_and_is_scoped_to_the_profile() {
         let root = tempfile::tempdir().unwrap();

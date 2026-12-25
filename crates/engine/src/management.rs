@@ -179,13 +179,7 @@ impl Store {
     /// Change the final destination, copying any staging data before changing
     /// the database so relocation to another volume preserves checkpoints.
     pub fn change_destination(&self, id: &str, path: &Path) -> Result<JobView> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.directory.join("engine.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("engine_busy")?;
+        let _lease = self.job_lease(id)?;
         let tx = self.write_transaction()?;
         let job = self.get(id)?;
         if !["queued", "paused", "failed", "canceled"].contains(&job.state.as_str()) {
@@ -270,17 +264,11 @@ impl Store {
             bail!("delete_requires_stopped_job");
         }
         let _lock = if job.state != "completed" {
-            let lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(self.directory.join("engine.lock"))?;
-            fs2::FileExt::try_lock_exclusive(&lock).context("engine_busy")?;
+            let lease = self.job_lease(id)?;
             if job.state != "canceled" {
                 self.request(id, "canceled")?;
             }
-            Some(lock)
+            Some(lease)
         } else {
             None
         };
