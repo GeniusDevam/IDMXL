@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Download video · IDMXL</title><link rel="stylesheet" href="popup.css"><link rel="stylesheet" href="media.css"></head>
+<body>
+  <header><span class="brand">IDMXL</span><h1>Download video</h1><p>Keep the original quality. Choose your video, then where to save it.</p></header>
+  <p id="media-status" role="status" aria-live="polite">Finding videos in this tab…</p>
+  <label>Detected source<select id="sources"></select></label>
+  <button id="refresh" type="button">Refresh sources</button>
+  <button id="inspect" type="button" disabled>Find qualities</button>
+  <form id="media-form">
+    <fieldset id="selection" disabled>
+      <label>Video or audio track<select id="tracks"></select></label>
+      <label>Audio language<select id="audio"></select></label>
+      <div class="columns"><label>Save as<select id="container"><option value="mp4">MP4</option><option value="mkv">Matroska (MKV)</option><option value="webm">WebM</option><option value="mov">QuickTime (MOV)</option><option value="m4a">Audio (M4A)</option><option value="mp3">Audio (MP3)</option><option value="ogg">Audio (OGG)</option><option value="wav">Audio (WAV)</option></select></label>
+      <label>Filename<input id="filename" type="text" maxlength="100" value="video" required></label></div>
+      <label><input id="audio-only" type="checkbox"> Save audio only</label>
+      <small>Tracks are copied without conversion. Choose a container that supports their codecs.</small>
+    </fieldset>
+    <div class="actions"><button id="download" type="submit" disabled>Choose location & download</button><button id="close" type="button" class="secondary">Cancel</button></div>
+  </form>
+  <p class="note">Finished, accessible videos and supported HLS/DASH streams. Protected streams and sources requiring browser-only access are unavailable. A detected source is checked when you choose it.</p>
+  <section aria-labelledby="downloads-heading"><h2 id="downloads-heading">Ongoing downloads</h2><p id="live-status" role="status"></p><div id="live-downloads"></div></section>
+  <script type="module" src="media-picker.js"></script>
+</body></html>

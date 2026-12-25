@@ -1,4 +1,4 @@
-param([switch]$Release, [switch]$Bundle,[string]$TauriConfig,[string]$MediaBuildDirectory)
+param([switch]$Release, [switch]$Bundle,[string]$TauriConfig,[string]$MediaBuildDirectory,[switch]$VideoPages)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $frontend = Join-Path $repo 'apps\desktop'
@@ -7,6 +7,8 @@ $profile = if ($Release -or $Bundle) { 'release' } else { 'debug' }
 . (Join-Path $PSScriptRoot 'tools.ps1')
 Initialize-IDMXLTools
 . (Join-Path $PSScriptRoot 'stage-media.ps1') -BuildDirectory $MediaBuildDirectory
+& (Join-Path $PSScriptRoot 'stage-torrent.ps1')
+if ($VideoPages) { & (Join-Path $PSScriptRoot 'stage-video.ps1') }
 
 function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments)

@@ -1,6 +1,8 @@
 # Dependency and distribution record
 
-Cargo.lock is authoritative for exact selected versions. Rust 1.99.0 is pinned in rust-toolchain.toml. This milestone uses Rust/C tooling and Python only for tests; Python is not a shipped runtime.
+Cargo.lock is authoritative for exact selected versions. Rust 1.99.0 is pinned in rust-toolchain.toml. Since 0.2.0, a packaged Python runtime is shipped exclusively with the native libtorrent worker. Users do not need a separate Python installation.
+
+The torrent worker pins libtorrent 2.1.1 and PyInstaller 6.16.0 in `torrent/requirements.txt`. Its staged build-dependencies file records the build environment. Redistribution notices for libtorrent, Boost, Python, OpenSSL and the PyInstaller bootloader exception are in `torrent/notices` and shipped with the worker. The inventory includes hashes of its native components and executable. The worker uses libtorrent's native protocol/disk implementation; Python hosts controls and durable state.
 
 Direct components: anyhow (MIT/Apache-2.0), clap (MIT/Apache-2.0), curl/curl-sys (MIT bindings with curl's own licence), ctrlc (MIT/Apache-2.0), fs2 (MIT/Apache-2.0), rusqlite (MIT) and bundled SQLite (public domain), serde/serde_json (MIT/Apache-2.0), sha2 (MIT/Apache-2.0), url (MIT/Apache-2.0), uuid (MIT/Apache-2.0), windows-sys (MIT/Apache-2.0), and tempfile (MIT/Apache-2.0, test-only).
 
@@ -33,4 +35,4 @@ Primary API references: [Chrono Local](https://docs.rs/chrono/0.4.45/chrono/offs
 
 New direct Rust dependencies are base64 0.22.1, ed25519-dalek 2.2.0, semver 1.0.28 and quick-xml 0.42.0, with exact graphs and licence expressions in the lockfiles/inventory. Controlled FFmpeg/ffprobe 9.0.2 helpers are now bundled under the scoped MEDIA.md workflow, with matching source archive, LGPL-2.1 notice, MinGW runtime terms and build recipe. AAC decoding supplies stream information; output always uses stream copy. No Python, extractor or fixture encoder runtime is shipped.
 
-Release signing uses operator-only cryptography, pinned in scripts/requirements-release.txt; it is separate from the shipped Ed25519 verifier. The refreshed SBOM records hashes for the exact staged FFmpeg executables in addition to locked package graphs. Historic component/notice counts above refer to earlier checkpoints. Root notice collection is not a full redistribution audit; native/static runtime obligations and the product licence remain unresolved before public distribution.
+Release signing uses operator-only cryptography, pinned in scripts/requirements-release.txt; it is separate from the shipped Ed25519 verifier. The refreshed SBOM records hashes for the exact staged FFmpeg executables in addition to locked package graphs. It also writes docs/THIRD-PARTY-NOTICES.txt, which the installer includes. Historic component/notice counts above refer to earlier checkpoints. Root notice collection is not a full redistribution audit; native/static runtime obligations and the product licence remain unresolved before public distribution.

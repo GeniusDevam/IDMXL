@@ -1,0 +1,6 @@
+{
+  "endpoint": "https://github.com/GeniusDevam/IDMXL/releases/latest/download/stable.json",
+  "artifact_origin": "https://github.com",
+  "public_key": "M85MTvEbZBtZpi68/LHYT+GowSQa74RcKyhLfNzgn3o=",
+  "channel": "stable"
+}

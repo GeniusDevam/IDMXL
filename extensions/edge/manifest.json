@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "IDMXL — Downloads",
-  "version": "0.1.6",
-  "description": "Manage downloads in IDMXL. Compatible files use its engine; browser-assisted mode tracks other browser downloads.",
+  "version": "0.4.0",
+  "description": "Download files, torrents and detected videos with IDMXL. Choose original video quality, audio and save location.",
   "permissions": [
     "contextMenus",
     "nativeMessaging",

@@ -3,7 +3,7 @@ members = ["crates/engine", "crates/cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -14,7 +14,7 @@ base64 = "0.22"
 ed25519-dalek = "2.2"
 semver = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-curl = { version = "0.4.51", features = ["static-curl", "http2"] }
+curl = { version = "0.4.51", features = ["static-curl", "http2", "poll_7_68_0"] }
 ctrlc = "3.4"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 fs2 = "0.4"

@@ -29,10 +29,33 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+pub(crate) fn public_addresses(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    let mut addresses: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| anyhow::anyhow!("dns_resolution_failed"))?
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    addresses.retain(|address| seen.insert(*address));
+    if addresses.is_empty()
+        || addresses.len() > 32
+        || addresses.iter().any(|ip| !is_public(ip.ip()))
+    {
+        bail!("private_network_blocked");
+    }
+    Ok(addresses)
+}
+
 /// Validate every answer, then pin libcurl to that exact set for this request.
 /// The caller repeats this for every redirect and every new request.
 pub fn pin_public<H: Handler>(easy: &mut Easy2<H>, source: &str) -> Result<()> {
     let url = crate::platform::checked_url(source)?;
+    #[cfg(feature = "fault-injection")]
+    if std::env::var("IDMXL_TEST_CAPTURE_ORIGIN").ok().as_deref()
+        == Some(url.origin().ascii_serialization().as_str())
+        && url.host_str().is_some_and(|h| h == "127.0.0.1")
+    {
+        return Ok(());
+    }
     let port = url
         .port_or_known_default()
         .ok_or_else(|| anyhow::anyhow!("invalid_url"))?;
@@ -48,22 +71,9 @@ pub fn pin_public<H: Handler>(easy: &mut Easy2<H>, source: &str) -> Result<()> {
             }
         }
         Host::Domain(host) => {
-            let mut addresses: Vec<_> = (host, port)
-                .to_socket_addrs()
-                .map_err(|_| anyhow::anyhow!("dns_resolution_failed"))?
-                .map(|n| n.ip())
-                .collect();
-            addresses.sort();
-            addresses.dedup();
-            if addresses.is_empty()
-                || addresses.len() > 32
-                || addresses.iter().any(|ip| !is_public(*ip))
-            {
-                bail!("private_network_blocked");
-            }
-            let ips = addresses
+            let ips = public_addresses(host, port)?
                 .iter()
-                .map(|ip| match ip {
+                .map(|address| match address.ip() {
                     IpAddr::V4(ip) => ip.to_string(),
                     IpAddr::V6(ip) => format!("[{ip}]"),
                 })

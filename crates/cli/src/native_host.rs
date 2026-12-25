@@ -35,6 +35,8 @@ struct Request {
     confirm_destination: Option<bool>,
     job_id: Option<String>,
     action: Option<String>,
+    context: Option<idmxl_engine::request_context::RequestContext>,
+    source_kind: Option<String>,
 }
 
 fn safe_name(name: Option<&str>) -> String {
@@ -143,11 +145,40 @@ pub fn serve(origin: &str) -> Result<()> {
                 || request.version == 3
                     && matches!(request.kind.as_str(), "media_inspect" | "media_enqueue")
                 || request.version == 4 && request.kind == "browser_sync"
-                || request.version == 5 && matches!(request.kind.as_str(), "jobs" | "control"))
+                || request.version == 5 && matches!(request.kind.as_str(), "jobs" | "control")
+                || request.version == 6
+                    && matches!(
+                        request.kind.as_str(),
+                        "prepare" | "status" | "commit" | "abort"
+                    )
+                || request.version == 7 && request.kind == "torrent_inspect"
+                || request.version == 8
+                    && matches!(request.kind.as_str(), "media_inspect" | "media_enqueue"))
             {
                 bail!("unsupported_message");
             }
             let id = uuid::Uuid::parse_str(&request.request_id).context("invalid_request_id")?;
+            if request.version != 8 && request.source_kind.is_some() {
+                bail!("invalid_message");
+            }
+            if request.version == 7 {
+                let source = request.url.as_deref().context("invalid_message")?;
+                let executable = std::env::current_exe()?;
+                let job = idmxl_engine::torrent::inspect_browser(
+                    &store.directory,
+                    &executable,
+                    source,
+                    request.context.as_ref(),
+                )?;
+                let opened =
+                    idmxl_engine::application::open_interface(&store, &executable).unwrap_or(false);
+                return Ok(
+                    serde_json::json!({"version":7,"accepted":true,"request_id":id.to_string(),"job_id":job["id"],"desktop_requested":opened}),
+                );
+            }
+            if request.version != 6 && request.context.is_some() {
+                bail!("invalid_message");
+            }
             if request.version == 5 {
                 if request.url.is_some()
                     || request.filename.is_some()
@@ -171,17 +202,47 @@ pub fn serve(origin: &str) -> Result<()> {
                     if !["start", "pause", "cancel", "retry"].contains(&action.as_str()) {
                         bail!("invalid_message");
                     }
-                    idmxl_engine::application::control_download(
-                        &store,
-                        &std::env::current_exe()?,
-                        &job,
-                        &action,
-                    )?;
+                    if let Some(torrent_id) = job.strip_prefix("torrent:") {
+                        idmxl_engine::torrent::request(
+                            &store.directory,
+                            &std::env::current_exe()?,
+                            &serde_json::json!({"kind":"control","id":torrent_id,"action":action}),
+                        )?;
+                    } else {
+                        idmxl_engine::application::control_download(
+                            &store,
+                            &std::env::current_exe()?,
+                            &job,
+                            &action,
+                        )?;
+                    }
                 } else if request.job_id.is_some() || request.action.is_some() {
                     bail!("invalid_message");
                 }
-                let jobs:Vec<_>=store.desktop_jobs()?.into_iter().filter(|j|!["completed","canceled"].contains(&j.state.as_str())).take(100).map(|j|
+                let mut jobs:Vec<_>=store.desktop_jobs()?.into_iter().filter(|j|!["completed","canceled"].contains(&j.state.as_str())).take(100).map(|j|
                     serde_json::json!({"id":j.id,"name":j.name,"state":j.state,"mode":j.mode,"received_bytes":j.received_bytes,"total_bytes":j.total_bytes,"speed_bytes_per_second":j.speed_bytes_per_second,"can_resume":j.mode!="browser"||j.replayable,"retry_not_before":j.retry_not_before,"last_http_status":j.last_http_status,"recovery_attempts":j.recovery_attempts})).collect();
+                if store.directory.join("torrent/torrents.db").is_file()
+                    && let Ok(snapshot) = idmxl_engine::torrent::request(
+                        &store.directory,
+                        &std::env::current_exe()?,
+                        &serde_json::json!({"kind":"list"}),
+                    )
+                {
+                    for j in snapshot["jobs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|j| {
+                            !["completed", "canceled", "selecting"]
+                                .contains(&j["state"].as_str().unwrap_or(""))
+                        })
+                    {
+                        if jobs.len() >= 100 {
+                            break;
+                        }
+                        jobs.push(serde_json::json!({"id":format!("torrent:{}",j["id"].as_str().unwrap_or("")),"name":j["name"],"state":j["state"],"mode":"torrent","received_bytes":j["received_bytes"],"total_bytes":j["total_bytes"],"speed_bytes_per_second":j["download_speed"],"can_resume":true}));
+                    }
+                }
                 return Ok(
                     serde_json::json!({"version":5,"accepted":true,"request_id":id.to_string(),"jobs":jobs}),
                 );
@@ -232,7 +293,7 @@ pub fn serve(origin: &str) -> Result<()> {
             {
                 bail!("invalid_message");
             }
-            if request.version == 3 {
+            if request.version == 3 || request.version == 8 {
                 if request.etag.is_some()
                     || request.total.is_some()
                     || request.browser_cancelled.is_some()
@@ -241,9 +302,10 @@ pub fn serve(origin: &str) -> Result<()> {
                 }
                 let url = request.url.context("invalid_message")?;
                 if request.kind == "media_inspect" {
-                    let inspection = idmxl_engine::manifests::discover(&url, true)?.view();
+                    let inspection =
+                        store.inspect_media(&url, true, request.source_kind.as_deref())?;
                     return Ok(
-                        serde_json::json!({"version":3,"accepted":true,"request_id":id.to_string(),"inspection":inspection}),
+                        serde_json::json!({"version":request.version,"accepted":true,"request_id":id.to_string(),"inspection":inspection}),
                     );
                 }
                 let container = request.container.context("invalid_message")?;
@@ -267,6 +329,7 @@ pub fn serve(origin: &str) -> Result<()> {
                 let job = store.add_media_handoff(
                     idmxl_engine::media::MediaRequest {
                         url,
+                        source_kind: request.source_kind,
                         selection: request.selection.context("invalid_message")?,
                         audio_selection: request.audio_selection,
                         audio_url: None,
@@ -283,8 +346,16 @@ pub fn serve(origin: &str) -> Result<()> {
                 if request.confirm_destination == Some(true) {
                     store.remember_destination(&id.to_string(), &destination)?;
                 }
+                let activation = if request.version == 8 {
+                    std::env::current_exe().ok().and_then(|exe| {
+                        idmxl_engine::application::activate_media(&store, &id.to_string(), &exe)
+                            .ok()
+                    })
+                } else {
+                    None
+                };
                 return Ok(
-                    serde_json::json!({"version":3,"accepted":true,"request_id":id.to_string(),"job_id":job.id}),
+                    serde_json::json!({"version":request.version,"accepted":true,"request_id":id.to_string(),"job_id":job.id,"activation":activation}),
                 );
             }
             if request.selection.is_some()
@@ -294,9 +365,23 @@ pub fn serve(origin: &str) -> Result<()> {
             {
                 bail!("invalid_message");
             }
-            if request.version == 2 {
+            if request.version == 2 || request.version == 6 {
                 let status = match request.kind.as_str() {
                     "prepare" => {
+                        // A repeated request already has its answer; only a new one
+                        // that will wait for the user gains from starting early.
+                        let early = if request.version == 6
+                            && request.confirm_destination == Some(true)
+                            && store.handoff_job(&id.to_string())?.is_none()
+                            && !store.location_declined(&id.to_string())?
+                        {
+                            Some(idmxl_engine::request_context::EarlyProbe::start(
+                                request.url.as_deref().context("invalid_message")?,
+                                request.context.as_ref().context("invalid_message")?,
+                            )?)
+                        } else {
+                            None
+                        };
                         let destination = chosen_destination(
                             &store,
                             &id.to_string(),
@@ -304,18 +389,34 @@ pub fn serve(origin: &str) -> Result<()> {
                             &directory,
                             request.confirm_destination == Some(true),
                         )?;
-                        let status = store.prepare_capture_at(
-                            &id.to_string(),
-                            request.url.as_deref().context("invalid_message")?,
-                            &destination,
-                            request.etag.as_deref().context("invalid_message")?,
-                            request
-                                .total
-                                .as_deref()
-                                .context("invalid_message")?
-                                .parse()
-                                .context("invalid_message")?,
-                        )?;
+                        let status = if request.version == 6 {
+                            store.prepare_native_capture(
+                                &id.to_string(),
+                                request.url.as_deref().context("invalid_message")?,
+                                &destination,
+                                request
+                                    .total
+                                    .as_deref()
+                                    .map(str::parse)
+                                    .transpose()
+                                    .context("invalid_message")?,
+                                request.context.as_ref().context("invalid_message")?,
+                                early,
+                            )?
+                        } else {
+                            store.prepare_capture_at(
+                                &id.to_string(),
+                                request.url.as_deref().context("invalid_message")?,
+                                &destination,
+                                request.etag.as_deref().context("invalid_message")?,
+                                request
+                                    .total
+                                    .as_deref()
+                                    .context("invalid_message")?
+                                    .parse()
+                                    .context("invalid_message")?,
+                            )?
+                        };
                         if request.confirm_destination == Some(true) {
                             store.remember_destination(&id.to_string(), &destination)?;
                         }
@@ -346,7 +447,7 @@ pub fn serve(origin: &str) -> Result<()> {
                     None
                 };
                 return Ok(
-                    serde_json::json!({"version":2,"accepted":true,"request_id":id.to_string(),"job_id":status.job_id,"filename":store.view(&status.job_id)?.name,"phase":status.phase,"expires":status.expires,"activation":activation}),
+                    serde_json::json!({"version":request.version,"accepted":true,"request_id":id.to_string(),"job_id":status.job_id,"filename":store.view(&status.job_id)?.name,"phase":status.phase,"expires":status.expires,"activation":activation}),
                 );
             }
             if request.etag.is_some()
@@ -409,6 +510,21 @@ pub fn serve(origin: &str) -> Result<()> {
                     "engine_busy",
                     "job_not_found",
                     "browser_cannot_resume",
+                    "invalid_media_kind",
+                    "invalid_media_manifest",
+                    "live_media_unsupported",
+                    "unsupported_media_protection_or_timeline",
+                    "media_audio_selection_required",
+                    "media_audio_group_mismatch",
+                    "media_selection_changed",
+                    "media_extension_mismatch",
+                    "video_resolver_missing",
+                    "video_resolver_untrusted",
+                    "video_resolver_failed",
+                    "video_resolver_timeout",
+                    "video_page_unavailable",
+                    "video_page_no_formats",
+                    "video_page_https_required",
                 ];
                 serde_json::json!({"version":1,"accepted":false,"error":if known.contains(&code.as_str()){code.as_str()}else{"handoff_rejected"}})
             }

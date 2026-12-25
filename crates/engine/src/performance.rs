@@ -71,6 +71,15 @@ pub(crate) struct Metrics {
     pub request_connect_ms: f64,
     pub request_tls_ms: f64,
     pub request_first_byte_ms: f64,
+    /// From the start of this run until payload first arrived.
+    pub first_payload_ms: Option<f64>,
+    /// Why this file used one response instead of resumable ranges.
+    pub sequential_reason: Option<&'static str>,
+    pub peak_connections: usize,
+    /// Tails handed from a slow response to an idle connection.
+    pub range_splits: u64,
+    /// Rejections absorbed while other responses kept arriving.
+    pub throttle_holds: u64,
     pub status: String,
 }
 
@@ -118,8 +127,18 @@ impl Metrics {
             request_connect_ms: 0.,
             request_tls_ms: 0.,
             request_first_byte_ms: 0.,
+            first_payload_ms: None,
+            sequential_reason: None,
+            peak_connections: 0,
+            range_splits: 0,
+            throttle_holds: 0,
             status: "incomplete".into(),
         })
+    }
+    pub fn first_byte(&mut self) {
+        if self.first_payload_ms.is_none() {
+            self.first_payload_ms = Some(milliseconds(self.started));
+        }
     }
     pub fn enabled(&self) -> bool {
         self.output.is_some()

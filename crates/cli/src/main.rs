@@ -80,6 +80,8 @@ enum Command {
     Cancel { id: String },
     /// Show the capabilities of the actually linked transport.
     Doctor,
+    /// BitTorrent worker request as JSON on stdin. Sources and tokens stay off the command line.
+    Torrent,
     /// Queue up to 1,000 explicit file jobs from a JSON array on stdin. Never starts them.
     Batch,
     /// Add a plain link list with automatic filenames and optional category folders from JSON stdin.
@@ -92,8 +94,10 @@ enum Command {
     MediaDetails { id: String },
     /// Replace an expired file URL from JSON stdin, retaining only provably matching checkpoints.
     RefreshSource { id: String },
-    /// Check authenticated release metadata; unconfigured previews do not access the network.
+    /// Ask the project's release page for a newer signed version.
     UpdateCheck,
+    /// Download and verify the version found by update-check. Never installs it.
+    UpdateDownload { version: String },
     /// Restore an update backup into a separate profile, preserving the current profile.
     UpdateRecover { directory: PathBuf },
     /// Get a queue's recurring local-time hours; --set reads a window or null from stdin.
@@ -118,6 +122,8 @@ enum Command {
     },
     /// Stop queue admission and pause its current transfer.
     QueuePause,
+    /// Set how many downloads the queue may run together, from 1 to 8.
+    QueueParallel { downloads: usize },
     /// Set the global queue bandwidth ceiling in bytes per second; zero means unlimited.
     QueueLimit { bytes_per_second: u64 },
 }
@@ -144,6 +150,14 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::UpdateDownload { version } = &cli.command {
+        let installer = idmxl_engine::updates::download(&directory, version)?;
+        println!(
+            "{}",
+            serde_json::json!({"installer":installer.path,"sha256":installer.sha256})
+        );
+        return Ok(());
+    }
     if let Command::UpdateRecover { directory } = &cli.command {
         println!(
             "{}",
@@ -153,6 +167,10 @@ fn run() -> Result<()> {
     }
     let store = Store::open(&directory)?;
     let value = match cli.command {
+        Command::Torrent => {
+            let request: serde_json::Value = read_json(2 * 1024 * 1024)?;
+            idmxl_engine::torrent::request(&directory, &std::env::current_exe()?, &request)?
+        }
         Command::Add {
             url,
             url_stdin,
@@ -227,7 +245,9 @@ fn run() -> Result<()> {
         Command::Pause { id } => serde_json::to_value(store.request(&id, "paused")?)?,
         Command::Cancel { id } => serde_json::to_value(store.request(&id, "canceled")?)?,
         Command::Doctor => unreachable!(),
-        Command::UpdateCheck | Command::UpdateRecover { .. } => unreachable!(),
+        Command::UpdateCheck | Command::UpdateDownload { .. } | Command::UpdateRecover { .. } => {
+            unreachable!()
+        }
         Command::QueueWindow { queue, set } => {
             if set {
                 let window: Option<idmxl_engine::QueueWindow> = read_json(16384)?;
@@ -251,9 +271,14 @@ fn run() -> Result<()> {
             #[serde(deny_unknown_fields)]
             struct Source {
                 url: String,
+                source_kind: Option<String>,
             }
             let input: Source = read_json(65536)?;
-            serde_json::to_value(idmxl_engine::manifests::discover(&input.url, false)?.view())?
+            serde_json::to_value(store.inspect_media(
+                &input.url,
+                false,
+                input.source_kind.as_deref(),
+            )?)?
         }
         Command::MediaAdd => serde_json::to_value(store.add_media(read_json(65536)?, false)?)?,
         Command::MediaDetails { id } => serde_json::to_value(store.media_details(&id)?)?,
@@ -295,6 +320,10 @@ fn run() -> Result<()> {
         Command::QueuePause => {
             store.set_queue_running(false)?;
             serde_json::json!({"status":"queue_paused"})
+        }
+        Command::QueueParallel { downloads } => {
+            store.set_active_downloads(downloads)?;
+            serde_json::json!({"active_downloads":store.active_downloads()?})
         }
         Command::QueueLimit { bytes_per_second } => {
             store.set_global_speed_limit(bytes_per_second)?;

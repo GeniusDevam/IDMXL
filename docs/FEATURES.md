@@ -1,18 +1,18 @@
 # Feature status
 
-Status on 19 October 2026. "Partial" means a useful subset exists; it does not satisfy the full original feature contract. Full release allocation remains in PLAN.md.
+Video workflow updated 8 November 2026; other rows retain their recorded qualification boundaries. "Partial" means a useful subset exists; it does not satisfy the full original feature contract. Full release allocation remains in PLAN.md.
 
 | ID | Capability | Current evidence/status |
 |---|---|---|
-| F01 | Acceleration | Implemented for the scoped release: 1-8 concurrent conditional requests (default ceiling four), grouped range leases, batched durable checkpoints, overlapped SHA-256 and saved automatic/fixed controls. See PERFORMANCE.md for design, diagnostics and qualification boundaries. |
+| F01 | Acceleration | Implemented for the scoped release: four connections at once, up to eight when they help, on servers with a strong ETag or strong Last-Modified date; slow tails handed to idle connections; batched durable checkpoints; overlapped SHA-256. See PERFORMANCE.md for design, diagnostics and qualification boundaries. |
 | F02 | Pause/resume/retry | Implemented for the scoped release: verified resume, persisted failed-request budgets/counts across process loss, bounded retries, HTTP-date/numeric Retry-After and persistent origin cooldowns. Retry now grants a failed job a fresh budget and one explicit job-scoped cooldown override, without lifting unrelated jobs' waits. |
 | F03 | Recovery | Partial: process-kill and publication tests; full fault/power-loss qualification pending. |
-| F04 | Queues/priorities | Partial: automatic named queues, priorities, checkpoint-based rotation and queue pause/resume; one active job. |
+| F04 | Queues/priorities | Partial: automatic named queues, priorities, checkpoint-based rotation between queues, queue pause/resume and one to eight downloads at once (three by default). |
 | F05 | Scheduling | Partial: one-time UTC starts/deadlines plus persisted weekday/overnight local queue windows, safe range checkpointing and single-stream finish behavior; wake and full DST/timezone-change qualification pending. |
-| F06 | Limits | Partial: per-job and global queue speed ceilings at admission; strict quotas and metered policies pending. |
+| F06 | Limits | Partial: per-job and global queue speed ceilings, applied to running resumable downloads when changed; strict quotas and metered policies pending. |
 | F07 | Categories/folders | Partial: editable extension-to-subfolder rules in desktop link import, safe generated names, collision reservation and no-overwrite publication; rules do not override explicit destinations. Native save choices learn a suggested default after four confirmations; the app edits that default and relocates queued/paused native file destinations while retaining checkpoints. Prepared-media/completed-file relocation remains outside this control. |
-| F08 | Browser handoff | Partial: explicit links, verified native takeover over 1,000,000 bytes and browser-assisted compatibility for other ordinary downloads. **Browser transfer** entries show original browser progress and controls without replaying the session. Native integrity/public-network checks remain enforced. Actual Edge explicit handoff/hash and Chrome native auto-open/start passed; the user confirmed Chrome browser-assisted capture/Pause/Resume with original generated data; completion/hash and broader media-popup qualification remain open. See TEST-EVIDENCE.md. |
-| F09 | Browser video button | Partial: clicked popup discovers video/audio element sources and queues supported public media. Blob/session-bound players and named site extractors are unsupported. |
+| F08 | Browser handoff | Scoped implementation: explicit links, verified native takeover over 1,000,000 bytes, same-origin GET context, one destination and independent IDMXL controls. Chrome is canceled/erased after successful handoff. Browser-only requests stay in Chrome; old Browser transfer records retain their prior owner. See BROWSER-HANDOFF.md and CAPTURE-TORRENTS.md. |
+| F09 | Browser video button | Automatic video detection, quality/audio picker, save confirmation and native queue controls. Supports direct media, supported HLS/DASH and page lookup for YouTube or other HTTPS sites with the separately staged tools. Protected, live and sign-in-only media are outside the supported set. See VIDEO-GRABBER.md. |
 | F10 | Video quality | Partial: exact rendition/audio choices for direct files, restricted clear HLS VOD and static DASH. No conversion or silent quality fallback; broader codecs/HDR qualification pending. |
 | F11 | Track combination | Partial: product queue, controlled helpers, retained tracks, audio-only and stream-copy verification. Original 8K MOV/RGB + PCM, HLS AAC ranges and DASH AAC/fMP4 fixtures pass; broader codec matrix pending. |
 | F12 | Batches | Partial: desktop plain-link import and bounded JSON file-job/link batches, deduplication, category folders and per-entry results; page discovery/video batches/playlists pending. |
@@ -31,7 +31,7 @@ Status on 19 October 2026. "Partial" means a useful subset exists; it does not s
 | F25 | Progress/history | Partial: history/search, received/durable bytes, sampled speed/ETA and actionable cooldowns; large-history/UI performance qualification pending. |
 | F26 | Interface | Partial: job/queue/schedule controls, tray, light/dark/system theme and folder reveal; full customization and accessibility qualification pending. |
 | F27 | Languages/accessibility | Pending qualification; English baseline. |
-| F28 | Installation/updates | Partial: NSIS, schema-v6 idle migration/backups, Ed25519 metadata and publisher-checked updater, paired recovery and owner setup tools. Production authority is unset; trusted update round trip, clean-machine and distribution gates remain. |
+| F28 | Installation/updates | Partial: NSIS, idle migration/backups, and Check for updates from signed GitHub releases, with automatic restore on failure and paired recovery. No publisher certificate; clean-machine and store distribution gates remain. |
 | F29 | Completion actions | Scoped implementation: explicit reveal-in-folder, optional fixed-text completion notifications while the interface runs, and explicit interface exit with background downloads retained. Windows suppression/installed notification qualification and advanced actions remain. |
 | F30 | Size/integrity | Partial: real 4 GiB-plus transfer/hash through a 397-character Unicode path passed; disk-full, reparse races and filesystem matrix pending. |
 | F31 | Sleep/network recovery | Partial: explicit rerun/resume; sleep/network-change qualification pending. |

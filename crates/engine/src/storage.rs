@@ -1,7 +1,6 @@
 //! Bounded network-to-disk queue. One worker owns range writes and durable batches.
-use crate::{Store, model::Extent, platform, transport::RECOVERY_BLOCK};
+use crate::{Store, hash::Sha256, model::Extent, platform, transport::RECOVERY_BLOCK};
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::File,
@@ -84,7 +83,9 @@ impl Sender {
         data: &[u8],
     ) -> Result<bool> {
         let before = self.queued.fetch_add(data.len(), Ordering::Relaxed);
-        if before.saturating_add(data.len()) > self.limit {
+        // An empty queue takes any one chunk, or a chunk above the limit could
+        // never be accepted and the transfer would pause for good.
+        if before > 0 && before.saturating_add(data.len()) > self.limit {
             self.queued.fetch_sub(data.len(), Ordering::Relaxed);
             return Ok(false);
         }
@@ -351,7 +352,7 @@ fn run(
                         let extent = Extent {
                             offset,
                             length,
-                            digest: format!("{:x}", lease.hash.finalize_reset()),
+                            digest: lease.hash.finish(),
                         };
                         pending.push(extent.clone());
                         pending_bytes += length;
@@ -372,6 +373,19 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_chunk_above_the_limit_is_accepted_only_by_an_empty_queue() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let sender = Sender {
+            tx,
+            queued: Arc::default(),
+            peak: Arc::default(),
+            limit: 4,
+        };
+        assert!(sender.write(1, 0, 20, 0, &[0; 10]).unwrap());
+        assert!(!sender.write(1, 0, 20, 10, &[0; 1]).unwrap());
+        assert_eq!(sender.queued.load(Ordering::Relaxed), 10);
+    }
     #[test]
     fn failed_worker_write_never_commits_an_extent() {
         let root = tempfile::tempdir().unwrap();

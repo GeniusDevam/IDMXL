@@ -15,6 +15,41 @@ pub(crate) fn backoff(attempt: u32, server: Option<Duration>) -> Duration {
     fallback.max(server.unwrap_or_default())
 }
 
+fn cool_origins(
+    tx: &rusqlite::Transaction<'_>,
+    source: &str,
+    rejected: &str,
+    at: i64,
+    deadline: i64,
+    learn: bool,
+) -> Result<()> {
+    let mut origins = [source, rejected]
+        .into_iter()
+        .map(|url| Ok(platform::checked_url(url)?.origin().ascii_serialization()))
+        .collect::<Result<Vec<_>>>()?;
+    origins.sort();
+    origins.dedup();
+    for origin in origins {
+        tx.execute("INSERT INTO origin_cooldowns VALUES(?1,?2) ON CONFLICT(origin) DO UPDATE SET until_ms=MAX(until_ms,excluded.until_ms)",params![origin,deadline])?;
+        if !learn {
+            continue;
+        }
+        // Origin learning is independent of the job's no-progress budget:
+        // making some progress must not erase a series of rejections.
+        let previous: i64 = tx
+            .query_row(
+                "SELECT interval_ms FROM origin_pacing WHERE origin=?1",
+                [&origin],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(NORMAL_INTERVAL_MS);
+        let interval = previous.saturating_mul(2).clamp(1000, 30000);
+        tx.execute("INSERT INTO origin_pacing VALUES(?1,?2,?3,0) ON CONFLICT(origin) DO UPDATE SET next_ms=MAX(next_ms,excluded.next_ms),interval_ms=excluded.interval_ms,successes=0",params![origin,at.saturating_add(interval),interval])?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn expire_recoveries(&self) -> Result<()> {
         self.db.execute("UPDATE jobs SET state='failed',error='recovery_timed_out',speed=0,eta=NULL WHERE state='waiting' AND requested='run' AND EXISTS(SELECT 1 FROM recovery_jobs r JOIN policies p ON p.job_id=r.job_id WHERE r.job_id=jobs.id AND r.generation=jobs.generation AND r.durable>=jobs.durable AND r.since_ms+p.recovery_timeout_seconds*1000<=?1)",[now()])?;
@@ -71,41 +106,51 @@ impl Store {
         if at.saturating_sub(since) as u64 >= timeout.as_millis().min(u64::MAX as u128) as u64 {
             bail!("recovery_timed_out");
         }
-        let delay = backoff(attempt, event.delay);
+        let mut delay = match event.delay {
+            // The rest of a wait that began while other responses were arriving.
+            Some(rest) if event.paced => rest,
+            stated => backoff(attempt, stated),
+        };
+        if event.status == 0 {
+            // Nothing asked us to stay away. Check again soon after Wi-Fi returns.
+            delay = delay.min(Duration::from_secs(30));
+        }
         let deadline = at.saturating_add(delay.as_millis().min(i64::MAX as u128) as i64);
         tx.execute("INSERT INTO recovery_jobs VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(job_id) DO UPDATE SET generation=excluded.generation,durable=excluded.durable,since_ms=excluded.since_ms,attempts=excluded.attempts,next_ms=excluded.next_ms,http_status=excluded.http_status",params![id,job.generation,job.durable,since,attempt,deadline,event.status])?;
         // A successful partial response remains useful. Throttling is governed by
         // a persisted time budget, independently of transport/corruption budgets.
         tx.execute("UPDATE jobs SET state='waiting',error=NULL,speed=0,eta=NULL,received=durable WHERE id=?1 AND requested='run'",[id])?;
-        let mut origins = [&job.url, &event.url]
-            .into_iter()
-            .map(|url| Ok(platform::checked_url(url)?.origin().ascii_serialization()))
-            .collect::<Result<Vec<_>>>()?;
-        origins.sort();
-        origins.dedup();
-        let media_parent = self.is_media(id)?;
-        for origin in origins {
-            tx.execute("INSERT INTO origin_cooldowns VALUES(?1,?2) ON CONFLICT(origin) DO UPDATE SET until_ms=MAX(until_ms,excluded.until_ms)",params![origin,deadline])?;
-            // A parent propagates a component's cooldown; it did not make a
-            // second failed request, so must not train pacing twice.
-            if media_parent {
-                continue;
-            }
-            // Origin learning is independent of the job's no-progress budget:
-            // making some progress must not erase a series of rejections.
-            let previous: i64 = tx
-                .query_row(
-                    "SELECT interval_ms FROM origin_pacing WHERE origin=?1",
-                    [&origin],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(NORMAL_INTERVAL_MS);
-            let interval = previous.saturating_mul(2).clamp(1000, 30000);
-            tx.execute("INSERT INTO origin_pacing VALUES(?1,?2,?3,0) ON CONFLICT(origin) DO UPDATE SET next_ms=MAX(next_ms,excluded.next_ms),interval_ms=excluded.interval_ms,successes=0",params![origin,at.saturating_add(interval),interval])?;
-        }
+        // A parent propagates a component's cooldown; it did not make a second
+        // failed request, so must not train pacing twice.
+        let learn = event.rate_limited() && !event.paced && !self.is_media(id)?;
+        cool_origins(&tx, &job.url, &event.url, at, deadline, learn)?;
         tx.commit()?;
         Ok((deadline, attempt))
+    }
+
+    /// Share a rejection with every job on its origin while the rejected job keeps
+    /// receiving its other, healthy responses.
+    pub(crate) fn hold_origin(&self, source: &str, event: &Throttled) -> Result<Duration> {
+        // A stated wait is followed as given; pacing already slows later requests.
+        let delay = event
+            .delay
+            .filter(|stated| *stated >= Duration::from_secs(1))
+            .unwrap_or_else(|| backoff(1, None));
+        let at = now();
+        let deadline = at.saturating_add(delay.as_millis().min(i64::MAX as u128) as i64);
+        let tx = self.write_transaction()?;
+        cool_origins(&tx, source, &event.url, at, deadline, event.rate_limited())?;
+        tx.commit()?;
+        Ok(delay)
+    }
+
+    pub(crate) fn origin_slowed(&self, url: &str) -> Result<bool> {
+        let origin = platform::checked_url(url)?.origin().ascii_serialization();
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM origin_pacing WHERE origin=?1 AND interval_ms>=1000)",
+            [origin],
+            |r| r.get(0),
+        )?)
     }
 
     pub(crate) fn admission_wait(&self, url: &str) -> Result<Duration> {
@@ -198,6 +243,7 @@ mod tests {
             delay: Some(Duration::from_secs(600)),
             status: 503,
             invalid_retry_after: false,
+            paced: false,
         }
     }
     #[test]
@@ -248,7 +294,7 @@ mod tests {
         let s = Store::open(root.path()).unwrap();
         assert_eq!(s.get(&j.id).unwrap().retry_not_before, Some(deadline));
         assert_eq!(s.get(&j.id).unwrap().state, "waiting");
-        assert!(s.next_queued().unwrap().is_none());
+        assert!(s.next_queued(|_| true).unwrap().map(|job| job.id).is_none());
         let other = s
             .add(crate::AddJob {
                 url: "https://other.example/file".into(),
@@ -257,7 +303,10 @@ mod tests {
                 expected_sha256: None,
             })
             .unwrap();
-        assert_eq!(s.next_queued().unwrap(), Some(other.id));
+        assert_eq!(
+            s.next_queued(|_| true).unwrap().map(|job| job.id),
+            Some(other.id)
+        );
         assert_eq!(
             s.admit_request("https://example.org/other").unwrap(),
             Duration::from_secs(1)
@@ -277,7 +326,7 @@ mod tests {
             .unwrap();
             s.expire_recoveries().unwrap();
             assert_eq!(s.get(&j.id).unwrap().state, action);
-            assert!(s.next_queued().unwrap().is_none());
+            assert!(s.next_queued(|_| true).unwrap().map(|job| job.id).is_none());
         }
     }
     #[test]

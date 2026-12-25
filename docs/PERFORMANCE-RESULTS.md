@@ -1,6 +1,45 @@
 # IDMXL performance implementation and validation
 
-Latest qualification: the [23 October large-file comparison](SPEED-RESULTS.md)
+## 25 December 2026: everyday defaults, old engine against new
+
+The old engine is the 14 November build. Both ran through the queue with their own defaults. Nothing here compares IDMXL with IDM.
+
+**Local server**, 40 ms latency, 2.5 MiB/s per connection unless marked unlimited. Median and range of three alternating rounds, in seconds. The laptop was also running another project's tests, so treat small differences as noise.
+
+| Workload | Old | New | Speed | CPU seconds | Verified |
+| --- | --- | --- | --- | --- | --- |
+| 24 MiB file | 5.9 (5.8–6.0) | 3.3 (3.3–3.9) | 1.8× | 0.7 → 0.5 | 3/3 → 3/3 |
+| 96 MiB file | 15.3 (13.8–16.7) | 8.7 (7.7–11.1) | 1.8× | 2.6 → 1.7 | 3/3 → 3/3 |
+| 48 MiB file, no ETag | 21.7 (21.6–21.7) | 6.5 (6.3–10.8) | 3.3× | 1.9 → 1.2 | 3/3 → 3/3 |
+| 24 files of 1 MiB | 19.9 (18.4–22.0) | 9.1 (8.0–12.4) | 2.2× | 1.9 → 1.8 | 3/3 → 3/3 |
+| 192 MiB, one response, unlimited | 14.1 (8.1–15.7) | 9.5 (5.6–11.7) | 1.5× | 5.2 → 3.3 | 3/3 → 3/3 |
+| 128 MiB, ranges, unlimited | 15.1 (4.9–20.7) | 4.5 (3.4–8.1) | 3.3× | 3.4 → 2.3 | 3/3 → 3/3 |
+| 120-segment playlist | 69.6 (66.8–70.7) | 16.7 (14.4–20.6) | 4.2× | 8.1 → 2.4 | 0/3 → 3/3 |
+
+The old engine rejects this playlist after downloading it, because it guesses the length of variable-bitrate AAC from its bitrate.
+
+**Real servers**, one laptop on an 80 Mbps line:
+
+| Download | Old | New |
+| --- | --- | --- |
+| Blender 4.5.9 ZIP, 399,051,129 bytes, order old, new, new, old | 49.2 s, 47.8 s | 51.5 s, 48.4 s |
+| CPU for that ZIP | 15.8 s, 17.2 s | 10.6 s, 11.7 s |
+| YouTube, *Big Buck Bunny* 480p and audio, 42 MB, one run each | 5.9 MB after 61 s, then stopped | Tracks in about 13 s, complete and verified in 20.5 s |
+
+Each ZIP matched the publisher's SHA-256. This server already gives the full line rate, so there was nothing left to gain in time. The YouTube run used a debug build of the new engine and a release build of the old one. The old engine was given 20 extra seconds for the link to become valid; without that it failed at once.
+
+**Resource use**, release builds:
+
+| Case | Old | New |
+| --- | --- | --- |
+| One refresh of a 1,000-download history (every 750 ms while the window is open) | 812 ms CPU | 62 ms CPU, and skipped when nothing changed |
+| 24 MiB at a 2 MiB/s limit | 9.45 s CPU in 12.8 s | 0.56 s CPU in 12.9 s |
+
+Not measured: a matched comparison with IDM, the 14 GB file, lines faster than 80 Mbps, and battery use. Data: [everyday-speed.json](evidence/everyday-speed.json).
+
+## Earlier results
+
+Large-file qualification: the [23 October large-file comparison](SPEED-RESULTS.md)
 completed the same verified 14 GB file in 26m57s for IDMXL versus 32m03s for IDM.
 IDMXL used 15.91% less time in that single pair, in sequential mode. The separate
 controlled comparison checks retained-validation overhead. The [earlier slower

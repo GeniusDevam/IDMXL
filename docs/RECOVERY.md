@@ -25,6 +25,19 @@ Automatic replay applies to reusable native file URLs and reusable components
 of supported clear HLS/DASH media. A one-use or uncertain URL is not silently
 retried. Browser-assisted transfers continue to use the browser's recovery rules.
 
+## Trouble that is retried by itself
+
+| What happened | What IDMXL does |
+| --- | --- |
+| 408, 425, 500, 502, 504 or 520–524 | Retries that part after 0.5 s, doubling to 30 s, while other parts continue. If nothing can continue, the job waits and resumes. |
+| Connection lost, reset or timed out | The same. A waiting job checks again within 30 seconds, so it continues soon after Wi-Fi returns. |
+| The server ends a response early | Retries from the last complete block. Only the block where it stopped uses the retry allowance, so a server that limits each connection does not exhaust a file that is progressing. |
+| 429 or 503 | Follows Retry-After. Responses already arriving are finished first. |
+| 404, 403 and other refusals | Fails at once with the reason. |
+
+A link that has never worked is tried three times and then reported, because a
+mistyped address should not wait for a day. A one-use link is never repeated.
+
 ## Recovery policy
 
 Valid `Retry-After` values support both delay seconds and HTTP dates, including
@@ -42,7 +55,7 @@ and deletion, and its saved extent records must still match. A new process or
 an invalidated session rechecks saved block hashes in full.
 
 Server cooldowns are shared by jobs on the same origin. Waiting releases the
-engine lock, allowing an eligible job on another origin to proceed. Media
+download slot, allowing an eligible job on another origin to proceed. Media
 component waits are reflected on their parent download; finished components are
 kept and hidden component jobs are not scheduled independently.
 

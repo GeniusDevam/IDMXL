@@ -222,6 +222,26 @@ input {
   font-size: 11px;
   padding: 19px 10px 0;
 }
+.update-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #334a41;
+  border-radius: 7px;
+  background: transparent;
+  color: #cfe0d6;
+  font-size: 12px;
+  padding: 10px;
+  margin-bottom: 16px;
+  cursor: pointer;
+}
+.update-button:hover:not(:disabled) {
+  background: #22392f;
+}
+.update-button:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
 .about-button span {
   margin-left: auto;
   font-size: 10px;
@@ -317,6 +337,76 @@ h1 + p {
 }
 .secondary:hover:not(:disabled) {
   background: #f1f6ee;
+}
+.update-panel {
+  padding: 15px 18px;
+  border: 1px solid #d8e6dc;
+  background: #edf5ee;
+  border-radius: 8px;
+  color: #41614b;
+  margin-bottom: 22px;
+  font-size: 12px;
+}
+.update-panel.failed {
+  background: #fff0ed;
+  border-color: #edc7bf;
+  color: #7c3f33;
+}
+.update-panel strong {
+  font-size: 13px;
+}
+.update-panel p {
+  margin: 6px 0 0;
+  line-height: 1.6;
+}
+.update-panel .progress {
+  margin-top: 10px;
+  background: #d5e4d8;
+}
+.update-panel details {
+  margin-top: 8px;
+}
+.update-panel summary {
+  cursor: pointer;
+}
+.update-notes {
+  white-space: pre-line;
+}
+.update-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.update-actions:empty {
+  display: none;
+}
+:root[data-theme="dark"] .update-panel {
+  background: #1c2b25;
+  border-color: #435348;
+  color: #cfe0d6;
+}
+:root[data-theme="dark"] .update-panel.failed {
+  background: #3a2420;
+  border-color: #6d443b;
+  color: #ffbba9;
+}
+:root[data-theme="dark"] .update-panel .progress {
+  background: #435348;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] .update-panel {
+    background: #1c2b25;
+    border-color: #435348;
+    color: #cfe0d6;
+  }
+  :root[data-theme="system"] .update-panel.failed {
+    background: #3a2420;
+    border-color: #6d443b;
+    color: #ffbba9;
+  }
+  :root[data-theme="system"] .update-panel .progress {
+    background: #435348;
+  }
 }
 .notice {
   display: flex;
@@ -530,6 +620,9 @@ h2 {
   letter-spacing: 1px;
 }
 .job {
+  /* Rows outside the window cost nothing to lay out or paint. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
   padding: 21px 24px;
   display: flex;
   gap: 15px;
@@ -830,8 +923,12 @@ label > small {
   .nav-item span,
   .nav-item small,
   .sidebar-note,
+  .update-button span,
   .about-button {
     display: none;
+  }
+  .update-button {
+    justify-content: center;
   }
   .brand-mark {
     width: 39px;
@@ -903,3 +1000,15 @@ label > small {
 .file-controls {display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:18px;}
 .file-controls p {width:100%;overflow-wrap:anywhere;}
 .danger {color:#b64040;}
+
+.torrent-panel { margin: 24px 0; padding: 20px; border: 1px solid var(--border, #d7dfdb); border-radius: 14px; }
+.torrent-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; margin-bottom:16px; }
+.torrent-panel h2 { margin:0 0 6px; font-size:1.2rem; }
+.torrent-table, .torrent-files { overflow:auto; margin:16px 0; max-height:380px; }
+.torrent-table table, .torrent-files table { border-collapse:collapse; width:100%; text-align:left; }
+.torrent-table td, .torrent-table th, .torrent-files td, .torrent-files th { padding:10px; border-bottom:1px solid var(--border, #d7dfdb); }
+.torrent-table small { display:block; margin-top:5px; opacity:.75; }
+.torrent-table progress { width:140px; accent-color:#20785c; }
+.torrent-dialog { width:min(900px, 94vw); max-height:90vh; overflow:auto; }
+.torrent-dialog details { padding:16px 0; }
+.torrent-panel .text-button { background:none; border:0; color:inherit; padding:0; font-weight:600; cursor:pointer; text-align:left; }

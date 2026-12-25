@@ -1,6 +1,6 @@
 //! Hash a growing immutable prefix using an independently opened read handle.
+use crate::hash::Sha256;
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
@@ -27,7 +27,7 @@ impl Verifier {
             let (lock, signal) = &*shared;
             let mut hash = Sha256::new();
             let mut position = 0u64;
-            let mut buffer = vec![0u8; 256 * 1024];
+            let mut buffer = vec![0u8; 1024 * 1024];
             loop {
                 let mut state = lock
                     .lock()
@@ -42,7 +42,7 @@ impl Verifier {
                 let finished = state.finish && position == available;
                 drop(state);
                 if stop || finished {
-                    return Ok((format!("{:x}", hash.finalize()), position));
+                    return Ok((hash.finish(), position));
                 }
                 while position < available {
                     if lock
@@ -50,7 +50,7 @@ impl Verifier {
                         .map_err(|_| anyhow::anyhow!("verification_worker_failed"))?
                         .stop
                     {
-                        return Ok((format!("{:x}", hash.finalize()), position));
+                        return Ok((hash.finish(), position));
                     }
                     let count = (available - position).min(buffer.len() as u64) as usize;
                     file.read_exact(&mut buffer[..count])
@@ -127,7 +127,9 @@ mod tests {
         writer.seek(SeekFrom::Start(0)).unwrap();
         writer.write_all(&first).unwrap();
         verifier.advance(262144);
-        let mut expected = Sha256::new();
+        // An independent implementation checks the one under test.
+        use sha2::Digest;
+        let mut expected = sha2::Sha256::new();
         expected.update(&first);
         expected.update(&last);
         assert_eq!(

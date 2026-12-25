@@ -4,8 +4,8 @@ use std::{
     path::Path,
 };
 
+use crate::hash::Sha256;
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
 use url::Url;
 
 pub fn checked_url(value: &str) -> Result<Url> {
@@ -189,7 +189,7 @@ pub fn hash_extent(file: &File, offset: u64, length: u64) -> Result<String> {
     let mut reader = file.try_clone()?;
     reader.seek(SeekFrom::Start(offset))?;
     let mut remaining = length;
-    let mut buffer = [0u8; 65536];
+    let mut buffer = vec![0u8; length.clamp(1, 1024 * 1024) as usize];
     let mut hash = Sha256::new();
     while remaining > 0 {
         let limit = remaining.min(buffer.len() as u64) as usize;
@@ -200,7 +200,7 @@ pub fn hash_extent(file: &File, offset: u64, length: u64) -> Result<String> {
         hash.update(&buffer[..count]);
         remaining -= count as u64;
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finish())
 }
 
 #[cfg(windows)]

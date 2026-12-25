@@ -116,3 +116,24 @@ A media parent stores a protected frozen plan and hidden component jobs. One eng
 ## ADR-014: release authority and paired recovery
 
 Preview builds have no update authority or network check. Production builds embed one HTTPS endpoint/artifact origin, Ed25519 metadata key and Authenticode publisher identity. Signed metadata binds product/channel/target/version, increasing sequence, freshness, hash and size; persisted high-water state rejects replay/equivocation. Installation validates publisher identity and takes an idle, integrity-checked database snapshot with matching old binaries. Recovery restores a separate profile from a protected receipt, preserving current history and downloads. Operator credentials/hosting and a real trusted upgrade rehearsal are external release gates.
+
+## ADR-015: independent job leases, dated identities and mid-flight splits (25 December 2026)
+
+This replaces the single active job of ADR-007, the opt-in controller and the ETag-only rule above.
+
+- **Ownership.** A transfer holds `transfer-<id>.lock` exclusively and `engine.lock` shared. Different jobs run side by side; one job has one owner. Upgrades and backups take `engine.lock` exclusively and still need an idle engine. Orphaned states are recovered per job, by whoever can take its lease. The lease file is removed when the job completes.
+- **Queue.** One coordinator picks jobs in order and gives them to persistent workers, each with its own database handle and connection pool. Retained validated sessions are shared between workers.
+- **Identity.** A strong `Last-Modified` is stored in the existing `etag` column with an `lm:` prefix. A strong ETag starts with a quote, so the two cannot be confused, and an older build simply starts such a job again. No schema change.
+- **Splitting.** The original response is cut at a recovery-block boundary by a cap in its receiver. The writer needs no change, because every boundary it sees is still a whole block. Splitting at HTTP level costs one closed connection.
+- **Segments.** Parts of a playlist are received whole in memory (8 MiB at most, larger ones use the ranged engine) and published in groups of 16 with the ordinary intent, rename and completion steps. A crash between them is finished by the same recovery that protects single files.
+- **Hashing.** File data uses Windows' SHA-256, with the portable implementation as fallback.
+
+## ADR-016: signed releases on GitHub without a publisher certificate (25 December 2026)
+
+This replaces the external release gates of ADR-014. Its signed description, monotonic receipt and paired recovery stay.
+
+- **Host.** `stable.json` and the installer are assets of the latest GitHub release. The address and public key are built in from `crates/engine/release.json`, so every build can update. There is no background check.
+- **Trust.** The Ed25519 signature binds version, size and SHA-256. The Authenticode check is optional, because it needs a bought certificate and requiring it left updates unusable. It is enforced as soon as a thumbprint is configured.
+- **Validity.** A static host cannot re-sign a description every two weeks, so it may be valid for up to 400 days instead of 14. The cost: someone able to block or replay the release page could hide a new version for longer. They still cannot install an old or changed one.
+- **Failure.** The installer step copies the whole program folder first and puts it back on any error, including a wrong version afterwards. It removes the engine before the installer runs, so that a browser cannot start a helper that locks files.
+- **Continuity.** What was running is stored before the pause and continued by the next start, also when the update did not happen.
