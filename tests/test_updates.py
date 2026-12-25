@@ -167,8 +167,10 @@ class UpdateDownloadTests(unittest.TestCase):
         self.assertEqual(Path(ready["installer"]).read_bytes(), INSTALLER)
 
     def test_the_same_or_an_older_version_is_not_offered(self):
-        for version in ("0.0.1", json.loads((ROOT / "apps/desktop/package.json").read_text("utf-8"))["version"]):
-            self.publish(version, issued=int(time.time() * 1000) + len(version) * 1000)
+        current = json.loads((ROOT / "apps/desktop/package.json").read_text("utf-8"))["version"]
+        for later, version in enumerate(("0.0.1", current)):
+            # A second description needs a later second, or it looks like a forged copy.
+            self.publish(version, issued=int(time.time() * 1000) + later * 2000)
             self.assertFalse(self.engine("update-check")["available"])
             self.assertEqual(self.engine("update-download", version), "update_selection_changed")
         self.assertFalse(any(path.endswith(".exe") for path, _ in self.requests))
@@ -247,9 +249,8 @@ class InstallStepTests(unittest.TestCase):
 
     def setUp(self):
         # Spaces, as in "C:\Users\First Last".
-        self.temp = tempfile.TemporaryDirectory(dir=ROOT / ".test-output", prefix="install step ")
-        self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
+        self.root = root = Path(tempfile.mkdtemp(dir=ROOT / ".test-output", prefix="install step "))
+        self.addCleanup(self.remove, root)
         self.app, self.recovery, setup = root / "Programs/IDMXL", root / "recovery", root / "download"
         self.recovery.mkdir()
         for folder, version in ((self.app, "1.0.0"), (setup / "payload", "2.0.0")):
@@ -272,13 +273,31 @@ class InstallStepTests(unittest.TestCase):
              str(ROOT / "scripts/install-update.ps1"), "-Installer", str(self.setup), "-InstalledDirectory", str(self.app),
              "-RecoveryDirectory", str(self.recovery), "-Version", version,
              "-Sha256", digest or hashlib.sha256(self.setup.read_bytes()).hexdigest(), *options],
-            capture_output=True, text=True, timeout=150)
+            capture_output=True, text=True, timeout=150,
+            # As inherited from a PowerShell 7 window, where these modules do not load.
+            env=dict(os.environ, PSModulePath=str(self.foreign_modules())))
         for _ in range(300):  # The app is opened without waiting for it.
             if (self.app / "opened.txt").exists():
                 break
             time.sleep(0.1)
         opened = (self.app / "opened.txt").read_text().split()
         return result.returncode, json.loads((self.recovery / "install-result.json").read_text("utf-8-sig")), opened
+
+    @staticmethod
+    def remove(folder):
+        # The app that was just opened may need a moment to exit.
+        for attempt in range(40):
+            with contextlib.suppress(OSError):
+                return shutil.rmtree(folder)
+            time.sleep(0.25)
+        shutil.rmtree(folder)
+
+    def foreign_modules(self):
+        module = self.root / "modules/Microsoft.PowerShell.Utility"
+        module.mkdir(parents=True, exist_ok=True)
+        (module / "Microsoft.PowerShell.Utility.psd1").write_text(
+            "@{ModuleVersion='7.0.0.0';PowerShellVersion='7.0';CompatiblePSEditions=@('Core');FunctionsToExport=@();CmdletsToExport=@('Get-FileHash')}")
+        return module.parent
 
     def versions(self):
         return {(self.app / name).read_bytes() == (self.programs / "2.0.0.exe").read_bytes()

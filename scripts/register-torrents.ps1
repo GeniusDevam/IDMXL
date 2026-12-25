@@ -1,4 +1,7 @@
 param([Parameter(Mandatory)][string]$Executable)
+# Started from a PowerShell 7 window, this process inherits module folders that
+# Windows PowerShell cannot use. Its own are all these commands need.
+$env:PSModulePath=Join-Path $PSHOME 'Modules'
 $ErrorActionPreference='Stop'
 $torrentApp=(Resolve-Path -LiteralPath $Executable).Path
 if ([IO.Path]::GetFileName($torrentApp) -ne 'idmxl-desktop.exe') {throw 'Choose the installed IDMXL desktop application.'}

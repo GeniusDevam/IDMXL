@@ -3,6 +3,9 @@ param([Parameter(Mandatory)][string]$Installer,[Parameter(Mandatory)][string]$In
   [ValidatePattern('^([a-fA-F0-9]{40})?$')][string]$Thumbprint,[int]$ParentProcessId,[int]$InstallerSeconds=600)
 # Runs detached while IDMXL is closed. Whatever happens, IDMXL opens again at the
 # end: the new version, or the previous one put back exactly as it was.
+# Started from a PowerShell 7 window, this process inherits module folders that
+# Windows PowerShell cannot use. Its own are all these commands need.
+$env:PSModulePath=Join-Path $PSHOME 'Modules'
 $ErrorActionPreference='Stop'
 $app=Join-Path $InstalledDirectory 'idmxl-desktop.exe'
 $engine=Join-Path $InstalledDirectory 'idmxl.exe'
