@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$Installer,[Parameter(Mandatory)][string]$InstalledDirectory,[Parameter(Mandatory)][string]$RecoveryDirectory,
   [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$Sha256,[Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
-  [ValidatePattern('^([a-fA-F0-9]{40})?$')][string]$Thumbprint,[int]$ParentProcessId)
+  [ValidatePattern('^([a-fA-F0-9]{40})?$')][string]$Thumbprint,[int]$ParentProcessId,[int]$InstallerSeconds=600)
 # Runs detached while IDMXL is closed. Whatever happens, IDMXL opens again at the
 # end: the new version, or the previous one put back exactly as it was.
 $ErrorActionPreference='Stop'
@@ -19,14 +19,17 @@ function Copy-Folder([string]$From,[string]$To) {
 function Stop-Helpers {
     # Browser hosts, workers and media tools end by themselves or resume safely
     # later. Any that remain would keep their files from being replaced.
+    # The limits are generous because the computer may be busy.
     $prefix=[IO.Path]::GetFullPath($InstalledDirectory).TrimEnd('\')+'\'
-    $limit=(Get-Date).AddSeconds(10)
+    $polite=(Get-Date).AddSeconds(5)
+    $limit=(Get-Date).AddSeconds(90)
     while ($true) {
-        $left=@(Get-Process | Where-Object { $_.Id -ne $PID -and $_.Path -and $_.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) })
+        $left=@(Get-Process -Name 'idmxl*','ffmpeg','ffprobe','yt-dlp','deno' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) })
         if (-not $left.Count) { return }
-        if ($left | Where-Object { $_.Path -eq $app }) { if ((Get-Date) -gt $limit) { throw 'IDMXL is still open.' } }
-        elseif ((Get-Date) -gt $limit.AddSeconds(-5)) { $left | Stop-Process -Force -ErrorAction SilentlyContinue }
-        if ((Get-Date) -gt $limit.AddSeconds(5)) { throw 'IDMXL is still running.' }
+        if ((Get-Date) -gt $limit) { throw 'IDMXL is still running.' }
+        # The window itself is never forced to close.
+        if ((Get-Date) -gt $polite) { $left | Where-Object { $_.Path -ne $app } | Stop-Process -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 200
     }
 }
@@ -44,8 +47,18 @@ try {
     # Without the engine, a browser cannot start a new helper in the middle of this.
     Remove-Item -LiteralPath $engine -Force
     Stop-Helpers
+    # Start-Process opens a file the way Explorer does. For a file marked as coming
+    # from the internet, that waits behind a prompt while IDMXL is closed. This file
+    # was just checked against the signed release, and the user chose to install it.
     # NSIS requires /D last and consumes the remaining unquoted directory text.
-    $process=Start-Process -FilePath $Installer -ArgumentList @('/S','/UPDATE',"/D=$InstalledDirectory") -PassThru -Wait -WindowStyle Hidden
+    $start=New-Object System.Diagnostics.ProcessStartInfo $Installer,"/S /UPDATE /D=$InstalledDirectory"
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $process=[System.Diagnostics.Process]::Start($start)
+    if (-not $process.WaitForExit($InstallerSeconds*1000)) {
+        & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $process.Id /T /F | Out-Null
+        throw 'The installer did not finish.'
+    }
     if ($process.ExitCode -ne 0) { throw 'Installer returned a failure.' }
     if (-not (Test-Path -LiteralPath $engine) -or "$(& $engine --version)" -notmatch ('(^|\s)'+[regex]::Escape($Version)+'$')) { throw 'The new engine is not in place.' }
     if ((Get-Item -LiteralPath $app).VersionInfo.ProductVersion -notmatch ('^'+[regex]::Escape($Version)+'(\.0)?$')) { throw 'The new app is not in place.' }

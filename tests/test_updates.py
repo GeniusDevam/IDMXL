@@ -211,7 +211,7 @@ static class Program {
   static int Main(string[] a) {
     string here = AppDomain.CurrentDomain.BaseDirectory, line = Environment.CommandLine;
     if (a.Length > 0 && a[0] == "--version") { Console.WriteLine("idmxl VERSION"); return 0; }
-    if (a.Length > 0 && a[0] == "--hold") { Thread.Sleep(60000); return 0; }
+    if (a.Length > 0 && a[0] == "--hold" || File.Exists(Path.Combine(here, "hang"))) { Thread.Sleep(60000); return 0; }
     int at = line.IndexOf("/D=");
     if (at < 0) { File.AppendAllText(Path.Combine(here, "opened.txt"), "VERSION\n"); return 0; }
     string target = line.Substring(at + 3), payload = Path.Combine(here, "payload");
@@ -261,17 +261,19 @@ class InstallStepTests(unittest.TestCase):
         (self.app / "video/tool.exe").write_bytes(b"separately installed")
         self.setup = setup / "IDMXL-setup.exe"
         shutil.copy(self.programs / "2.0.0.exe", self.setup)
+        # Every IDMXL download is marked as coming from the internet. Opened like a
+        # double-clicked file, it would wait for somebody to answer a Windows prompt.
+        Path(str(self.setup) + ":Zone.Identifier").write_bytes(b"[ZoneTransfer]\r\nZoneId=3\r\n")
 
-    def install(self, version="2.0.0", digest=None):
-        started = time.monotonic()
+    def install(self, *options, version="2.0.0", digest=None):
+        # The limit also proves that nothing waits for somebody to click.
         result = subprocess.run(
             [str(POWERSHELL), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
              str(ROOT / "scripts/install-update.ps1"), "-Installer", str(self.setup), "-InstalledDirectory", str(self.app),
              "-RecoveryDirectory", str(self.recovery), "-Version", version,
-             "-Sha256", digest or hashlib.sha256(self.setup.read_bytes()).hexdigest()],
-            capture_output=True, text=True, timeout=90)
-        self.elapsed = time.monotonic() - started
-        for _ in range(100):  # The app is opened without waiting for it.
+             "-Sha256", digest or hashlib.sha256(self.setup.read_bytes()).hexdigest(), *options],
+            capture_output=True, text=True, timeout=150)
+        for _ in range(300):  # The app is opened without waiting for it.
             if (self.app / "opened.txt").exists():
                 break
             time.sleep(0.1)
@@ -300,6 +302,12 @@ class InstallStepTests(unittest.TestCase):
         self.assertEqual(self.versions(), {False})
         self.assertEqual((self.app / "notes.txt").read_text(), "1.0.0")
         self.assertEqual((self.app / "video/tool.exe").read_bytes(), b"separately installed")
+
+    def test_a_stuck_installer_does_not_leave_the_user_without_the_app(self):
+        (self.setup.parent / "hang").touch()
+        code, result, opened = self.install("-InstallerSeconds", "3")
+        self.assertEqual((code, result["reason"], opened), (1, "The installer did not finish.", ["1.0.0"]), result)
+        self.assertEqual(self.versions(), {False})
 
     def test_an_installer_with_the_wrong_version_is_undone(self):
         code, result, opened = self.install(version="3.0.0")
